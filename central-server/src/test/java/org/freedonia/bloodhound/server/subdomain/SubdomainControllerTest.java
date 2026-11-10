@@ -240,6 +240,36 @@ class SubdomainControllerTest {
     }
 
     @Test
+    void add_hostnameEndingInANumber_rejected_evenUnderALegacyNumericTarget() {
+        // A target created before HostnamePattern refused numeric final labels could have a root
+        // like "0.5"; a subdomain such as "012.0.0.5" is then a suffix match (in scope), and
+        // Chromium would read it as 10.0.0.5. The shape check must refuse it regardless of scope.
+        Target legacy = new Target(targetId, orgId, "0.5", "OWN", "UNAUTHORIZED", 3600, Instant.now(), true, Instant.now(), null);
+        when(targetRepository.findByIdAndOrganization(targetId, orgId)).thenReturn(Optional.of(legacy));
+
+        for (String hostname : List.of("012.0.0.5", "0.5")) {
+            assertThatThrownBy(() -> controller.add(
+                            targetId, new SubdomainController.AddSubdomainRequest(hostname), principal))
+                    .isInstanceOf(ResponseStatusException.class)
+                    .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode().value()).isEqualTo(400));
+        }
+        verify(subdomainRepository, never()).upsert(any(), any(), any(), any(), any());
+    }
+
+    @Test
+    void add_numericNonFinalLabel_stillAccepted() {
+        when(targetRepository.findByIdAndOrganization(targetId, orgId)).thenReturn(Optional.of(target()));
+        when(subdomainRepository.findByTargetAndHostname(targetId, "10.0.0.1.example.com"))
+                .thenReturn(Optional.of(subdomain("10.0.0.1.example.com")));
+
+        ResponseEntity<SubdomainSummary> response = controller.add(
+                targetId, new SubdomainController.AddSubdomainRequest("10.0.0.1.example.com"), principal);
+
+        assertThat(response.getStatusCode().value()).isEqualTo(201);
+        verify(subdomainRepository).upsert(targetId, "10.0.0.1.example.com", "MANUAL", List.of(), null);
+    }
+
+    @Test
     void add_bareRootDomain_isInScope() {
         when(targetRepository.findByIdAndOrganization(targetId, orgId)).thenReturn(Optional.of(target()));
         when(subdomainRepository.findByTargetAndHostname(targetId, "example.com"))

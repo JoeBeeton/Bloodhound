@@ -188,6 +188,57 @@ class SafeAddressValidatorTest {
         assertThrows(IOException.class, () -> SafeAddressValidator.requireSafeIfResolvable("fd00::1"));
     }
 
+    @Test
+    void requireResolvableAndSafe_unresolvableHostname_throws_unlikeRequireSafeIfResolvable() throws Exception {
+        // ".invalid" is reserved by RFC 2606 to never resolve.
+        String unresolvable = "definitely-not-a-real-host.invalid";
+        SafeAddressValidator.requireSafeIfResolvable(unresolvable); // lenient variant: no throw
+        assertThrows(IOException.class, () -> SafeAddressValidator.requireResolvableAndSafe(unresolvable));
+    }
+
+    @Test
+    void requireResolvableAndSafe_hexShorthandJavaCannotParse_throws() {
+        // Java treats this as a DNS name that fails to resolve; Chromium reads it as 127.0.0.1.
+        assertThrows(IOException.class, () -> SafeAddressValidator.requireResolvableAndSafe("0x7f.1"));
+    }
+
+    @Test
+    void requireResolvableAndSafe_privateAndLoopbackLiterals_throw() {
+        assertThrows(IOException.class, () -> SafeAddressValidator.requireResolvableAndSafe("127.0.0.1"));
+        assertThrows(IOException.class, () -> SafeAddressValidator.requireResolvableAndSafe("172.20.0.10"));
+        assertThrows(IOException.class, () -> SafeAddressValidator.requireResolvableAndSafe("::1"));
+    }
+
+    @Test
+    void requireResolvableAndSafe_publicLiteral_passes() throws Exception {
+        SafeAddressValidator.requireResolvableAndSafe("8.8.8.8");
+    }
+
+    @Test
+    void endsInANumber_numericOrHexFinalLabel_true() {
+        assertTrue(SafeAddressValidator.endsInANumber("012.0.0.5"));
+        assertTrue(SafeAddressValidator.endsInANumber("127.1"));
+        assertTrue(SafeAddressValidator.endsInANumber("2130706433"));
+        assertTrue(SafeAddressValidator.endsInANumber("0x7f.1"));
+        assertTrue(SafeAddressValidator.endsInANumber("foo.0x7f"));
+        assertTrue(SafeAddressValidator.endsInANumber("foo.0X"));
+        assertTrue(SafeAddressValidator.endsInANumber("evil.example.123"));
+        assertTrue(SafeAddressValidator.endsInANumber("10.0.0.1."));
+    }
+
+    @Test
+    void endsInANumber_ordinaryHostnames_false() {
+        assertFalse(SafeAddressValidator.endsInANumber("example.com"));
+        assertFalse(SafeAddressValidator.endsInANumber("123.example.com"));
+        assertFalse(SafeAddressValidator.endsInANumber("10.0.0.1.example.com"));
+        assertFalse(SafeAddressValidator.endsInANumber("www.example.co.uk"));
+        assertFalse(SafeAddressValidator.endsInANumber("xn--bcher-kva.example"));
+        assertFalse(SafeAddressValidator.endsInANumber("example.0xg"));
+        assertFalse(SafeAddressValidator.endsInANumber("example.com."));
+        assertFalse(SafeAddressValidator.endsInANumber(""));
+        assertFalse(SafeAddressValidator.endsInANumber(null));
+    }
+
     // parseAllowlist coverage - the actual env-var-to-static-field wiring (BLOODHOUND_SSRF_
     // ALLOWLIST -> ALLOWLISTED_HOSTNAMES, read once at class load) isn't exercised here since
     // that would need a real env var set before this JVM starts; live-verified instead (see the

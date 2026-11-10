@@ -17,8 +17,21 @@ import java.util.regex.Pattern;
  */
 public final class HostnamePattern {
 
+    /**
+     * The leading negative lookahead rejects any value whose final label is all digits, or a
+     * {@code 0x}-prefixed hex number (the WHATWG URL Standard's "ends in a number" rule, mirrored
+     * worker-side by {@code SafeAddressValidator#endsInANumber}). Without it, {@code 012.0.0.5}
+     * and {@code 0x7f.1} both matched the label grammar below. Browsers and libc parse such a host
+     * as an IPv4 address with octal/hex parts ({@code 012.0.0.5} is 10.0.0.5, {@code 0x7f.1} is
+     * 127.0.0.1), while Java reads the first as the public 12.0.0.5 and the second as a DNS name
+     * that does not resolve - so the creation-time SSRF check and the program that eventually
+     * connects (the screenshot sidecar's Chromium) disagreed about where the target was. No real
+     * public suffix is numeric, so nothing legitimate is lost; numeric labels anywhere else
+     * ({@code 123.example.com}, {@code 10.0.0.1.example.com}) are still accepted.
+     */
     public static final String REGEX =
-            "^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$";
+            "^(?!.*\\.(?:[0-9]+|0[xX][0-9A-Fa-f]*)$)"
+                    + "[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$";
 
     public static final Pattern PATTERN = Pattern.compile(REGEX);
 

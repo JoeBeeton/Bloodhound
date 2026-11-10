@@ -56,7 +56,10 @@ networks:
   # screenshotter (see docker-compose.prod.yml's own comment on why that's kept on, not
   # disabled), which has no idea what "central-server" is - confirmed live, DNS resolution of
   # that name failed outright through gluetun after a restart. extra_hosts (also in
-  # docker-compose.prod.yml) is the fix, and it needs a stable IP to point at.
+  # docker-compose.prod.yml) was the fix, and it needed a stable IP to point at. Since the
+  # worker-gateway change, gluetun is no longer on app_net at all and its extra_hosts points at
+  # worker-gateway on worker_net instead, so nothing depends on this pin any more; it is kept
+  # because removing it would renumber a live network for no gain.
   app_net:
     ipam:
       config:
@@ -157,11 +160,12 @@ services:
     networks:
       db_net:
       # Static, not the plain list form every other service here uses - see app_net's own
-      # comment above on why: gluetun's extra_hosts entry (docker-compose.prod.yml) needs a
-      # fixed address for "central-server" to point at. .10, not .2: gluetun itself has no pin
-      # of its own and grabs whatever IPAM hands out first on network creation - confirmed live
-      # it can take .2 before this pin is honored, a real allocation-order race, not a
-      # hypothetical one. Both addresses are now explicit specifically to remove that race.
+      # comment above on why: gluetun's extra_hosts entry (docker-compose.prod.yml) needed a
+      # fixed address for "central-server" to point at. .10, not .2: gluetun itself had no pin
+      # of its own and grabbed whatever IPAM handed out first on network creation - confirmed
+      # live it could take .2 before this pin was honored, a real allocation-order race, not a
+      # hypothetical one. (Historical: gluetun has since left app_net and now reaches only
+      # worker-gateway - see docker-compose.prod.yml. The pin is harmless and kept.)
       app_net:
         ipv4_address: 172.20.0.10
     # A container-hardening review found no service in this file had a memory/CPU ceiling at all -

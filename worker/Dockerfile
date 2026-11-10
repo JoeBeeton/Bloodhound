@@ -122,8 +122,8 @@ RUN curl -fsSL -O \
 # for this one-time template-install step.
 #
 # The chmod matters: nuclei writes the corpus with 0700 directories, so after the non-root
-# USER switch below the worker's uid 1000 couldn't read a single template. nuclei then died
-# with "FTL Could not run nuclei: no templates provided for scan" - to stderr, which
+# USER switch below the worker's uid (1000 at the time, 10001 now) couldn't read a single
+# template. nuclei then died with "FTL Could not run nuclei: no templates provided for scan" - to stderr, which
 # NucleiFetcher used to discard - and every NUCLEI_SCAN job "completed" with 0 findings for
 # two weeks before the live data (hosts with confirmed deprecated TLS, zero nuclei hits)
 # gave it away. Done in the same layer as the download so the final image doesn't carry
@@ -154,7 +154,9 @@ COPY --from=nuclei /tmp/nuclei-templates /opt/nuclei-templates
 # own blocklist has nothing to add here.
 RUN touch /etc/zgrab2-blocklist.conf
 
-COPY --from=build --chown=1000:1000 /project/worker/build/libs/worker.jar app.jar
+# Root-owned (no --chown): the worker only needs to read its own jar, and a compromised worker
+# process should not be able to rewrite it. It used to be chowned to the worker's previous uid.
+COPY --from=build /project/worker/build/libs/worker.jar app.jar
 # A container-hardening review found this (and central-server's/webui's) had no USER directive -
 # ran as root by default. worker is the highest-value target for this fix specifically: it
 # bundles subfinder/naabu/zgrab2/nuclei, all of which parse untrusted responses from real external
@@ -165,7 +167,16 @@ COPY --from=build --chown=1000:1000 /project/worker/build/libs/worker.jar app.ja
 # has no /etc/passwd entry and so no real home directory; /tmp is reliably world-writable
 # regardless of which UID owns it, giving any tool that wants to write somewhere a valid target
 # without needing to special-case each one the way zgrab2's blocklist already had to be.
+#
+# uid/gid 10001, not 1000: in production the workers share one network namespace with ZAP (uid 1000
+# in zaproxy/zap-stable) and the browserless/Chromium screenshotter (uid 999), and the gluetun
+# firewall rules that keep Chromium and ZAP away from the job gateway and from each other's
+# loopback ports match on the owning uid (see gluetun/post-rules.txt). With the worker on 1000 the
+# kernel could not tell worker traffic from ZAP traffic. Nothing in this image depends on the
+# number: the only files the worker reads are world-readable (app.jar, the a+rX template corpus,
+# /etc/zgrab2-blocklist.conf), and everything it writes goes under HOME=/tmp. If you change it,
+# change post-rules.txt with it.
 ENV HOME=/tmp
-USER 1000:1000
+USER 10001:10001
 EXPOSE 8081
 ENTRYPOINT ["java", "-jar", "app.jar"]

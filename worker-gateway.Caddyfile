@@ -1,0 +1,51 @@
+# worker-gateway (docker-compose.prod.yml): the ONLY route from the VPN scan namespace (gluetun
+# plus the workers, ZAP and the screenshotter sharing it) to anything on app_net.
+#
+# Why it exists: the scan namespace runs tools that connect wherever untrusted content tells them
+# to - a real browser rendering lookalike domains, a crawler, nuclei templates, ZAP. When gluetun
+# was itself attached to app_net, every one of those processes could open TCP connections to
+# central-server's whole HTTP surface, webui, postfix, Caddy and the host, so a hostile page or
+# redirect could reach the control plane. gluetun now sits only on worker_net, and this proxy is
+# the one thing on worker_net that also has an app_net interface. It forwards exactly the
+# worker job API and nothing else - every other path, and every other method, is a 404 here.
+#
+# Workers reach it as http://worker-gateway:8080 (CENTRAL_SERVER_URL, set for the workers in
+# docker-compose.prod.yml; gluetun's extra_hosts maps the name, since gluetun's own DNS can't
+# resolve compose service names).
+{
+	auto_https off
+	admin off
+}
+
+:8080 {
+	# What the worker actually calls (see worker JobPollingLoop / JobHeartbeatSender /
+	# GithubSecretLeakFetcher and central-server JobController): POST /api/v1/jobs/claim,
+	# PATCH /api/v1/jobs/{id}/heartbeat, POST /api/v1/jobs/{id}/result|fail|github-secret-search-token.
+	#
+	# A strict regexp rather than `path /api/v1/jobs/*`: the decoded path may contain only
+	# letters, digits, '-' and the separating slashes. That leaves nothing for central-server's
+	# Tomcat to normalise differently from how this matcher saw it - no '..', no ';' path
+	# parameters (Tomcat strips those before resolving dot-segments, the classic way to make a
+	# prefix match and the backend disagree), no encoded characters (they are decoded before
+	# matching, so %2e%2e arrives here as '..' and fails the character class).
+	@jobs {
+		method POST PATCH
+		path_regexp ^/api/v1/jobs/[A-Za-z0-9-]+(/[A-Za-z0-9-]+)?$
+	}
+
+	# `route` forces as-written order (see the main Caddyfile's identical comment: without it,
+	# Caddy's fixed directive order would run `respond` before `reverse_proxy`).
+	route {
+		reverse_proxy @jobs central-server:8080 {
+			# central-server trusts forwarded headers unconditionally
+			# (server.forward-headers-strategy: framework in application.yml). Caddy already
+			# replaces X-Forwarded-For/-Proto/-Host from an untrusted client with its own values;
+			# these are the ones Spring also honours that Caddy passes through untouched.
+			header_up -Forwarded
+			header_up -X-Forwarded-Prefix
+			header_up -X-Forwarded-Port
+			header_up -X-Forwarded-Ssl
+		}
+		respond 404
+	}
+}

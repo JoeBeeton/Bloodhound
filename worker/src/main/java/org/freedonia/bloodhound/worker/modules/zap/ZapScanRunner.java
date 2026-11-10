@@ -182,7 +182,8 @@ public class ZapScanRunner {
      * this class's own history records a live crawl requesting Trustpilot, Vimeo, and Facebook
      * mid-scan. {@code maxChildren} bounds total page COUNT, not which hosts get visited at all.
      * Scopes the spider (via {@link #spiderAndCheck}'s {@code contextName} param) to exactly this
-     * hostname, over either scheme, on any port - ZAP's own Context "Include in Context" regex,
+     * hostname, over either scheme, on that scheme's default port only (see {@link
+     * #contextRegex}) - ZAP's own Context "Include in Context" regex,
      * evaluated by its Java regex engine, so the hostname (already validated upstream against a
      * strict DNS-label pattern - see HostnamePattern) is escaped via {@link Pattern#quote} rather
      * than hand-built. Best-effort: a failed call here costs an unscoped spider for this one run,
@@ -192,11 +193,27 @@ public class ZapScanRunner {
     private void scopeContextToHost(String hostname) {
         try {
             call("/JSON/context/action/newContext/", Map.of("contextName", CONTEXT_NAME));
-            String regex = "^https?://" + Pattern.quote(hostname) + "(:[0-9]+)?(/.*)?$";
-            call("/JSON/context/action/includeInContext/", Map.of("contextName", CONTEXT_NAME, "regex", regex));
+            call("/JSON/context/action/includeInContext/",
+                    Map.of("contextName", CONTEXT_NAME, "regex", contextRegex(hostname)));
         } catch (ScanModuleException e) {
             log.warn("could not scope ZAP's context to {} - spider will run unscoped for this run: {}", hostname, e.getMessage());
         }
+    }
+
+    /**
+     * The context's include regex. It used to end {@code (:[0-9]+)?}, admitting the target host on
+     * ANY port - so a link on the target's own page to {@code http://<target>:8080/...} was in
+     * scope, and ZAP would spider (and, via ascan's recurse, attack) whatever answered on that port
+     * at the address the name resolved to at that moment. ZAP resolves names itself, after
+     * SafeAddressValidator's check, so a rebind there could aim that at an internal service on an
+     * arbitrary port. Scans are entered at {@code https://<host>/} or {@code http://<host>/} (see
+     * {@link #runFullScan}), so nothing legitimate needs another port: only the scheme's default
+     * port is in scope now, written either implicitly or explicitly ({@code :443}/{@code :80}) in
+     * case ZAP normalises URLs with the port spelled out. Package-visible for unit testing.
+     */
+    static String contextRegex(String hostname) {
+        String host = Pattern.quote(hostname);
+        return "^(?:https://" + host + "(?::443)?|http://" + host + "(?::80)?)(?:/.*)?$";
     }
 
     private record SpiderResult(String targetUrl, boolean reachable) {}

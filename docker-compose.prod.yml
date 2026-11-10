@@ -41,6 +41,18 @@ services:
   # comment) apparently needs the connecting process to hold NET_ADMIN to actually use those
   # non-default tables for a new TCP socket, not just to configure them. Without this, the whole
   # shared-namespace design is silently broken for exactly the kind of traffic it exists to carry.
+  #
+  # CENTRAL_SERVER_URL: the workers no longer reach central-server directly. gluetun (whose
+  # namespace they share) has no interface on app_net any more - see the worker-gateway and
+  # gluetun services below - so the only control-plane endpoint reachable from here is
+  # worker-gateway, which forwards /api/v1/jobs/* and nothing else. Set explicitly rather than
+  # inherited from .env's CENTRAL_SERVER_URL, which webui shares and which must keep pointing at
+  # the real central-server. "central-server" deliberately no longer resolves inside this
+  # namespace at all, so anything that still tried to use it fails loudly instead of silently.
+  #
+  # BLOODHOUND_SSRF_ALLOWLIST: emptied. The base file sets it to juiceshop.local for the
+  # dev-fixtures practice target, which prod never runs; inherited here it exempted that one name
+  # from every SSRF guard for no benefit.
   worker-1: &worker-vpn-override
     networks: !override []
     network_mode: "service:gluetun"
@@ -49,7 +61,11 @@ services:
     depends_on:
       gluetun:
         condition: service_started
+      worker-gateway:
+        condition: service_started
     environment:
+      CENTRAL_SERVER_URL: http://worker-gateway:8080
+      BLOODHOUND_SSRF_ALLOWLIST: ""
       ZAP_BASE_URL: http://localhost:8080
       SCREENSHOTTER_BASE_URL: http://localhost:3000
 
@@ -98,6 +114,39 @@ services:
           memory: 256M
           cpus: "0.5"
 
+  # The one bridge from the VPN scan namespace to app_net - see worker-gateway.Caddyfile for what
+  # it forwards (the worker job API, POST/PATCH /api/v1/jobs/*, nothing else) and why. A security
+  # review found that with gluetun attached to app_net, every process sharing its namespace -
+  # including Chromium rendering attacker-registered lookalike domains, katana, nuclei and ZAP -
+  # could open connections to central-server's whole HTTP surface, webui, postfix, Caddy and the
+  # host. Now gluetun is only on worker_net, and this container is the only thing on worker_net
+  # that also sits on app_net. Pinned address because gluetun's extra_hosts points at it (gluetun's
+  # own DNS can't resolve compose service names - see its comment below), and because the
+  # iptables rules in gluetun/post-rules.txt allow exactly 172.23.0.2:8080 and nothing else on
+  # this subnet. Image pinned by digest (the caddy:2-alpine build validated with this config).
+  # Least privilege: no capabilities except the one the caddy binary carries as a file capability
+  # (exec fails with "operation not permitted" if it's missing from the bounding set).
+  worker-gateway:
+    image: caddy:2.11-alpine@sha256:78bd35025c7ba85961dd149ae670315129954e77abe2383ac47c89106b35ade9
+    restart: unless-stopped
+    volumes:
+      - ./worker-gateway.Caddyfile:/etc/caddy/Caddyfile:ro
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      app_net:
+      worker_net:
+        ipv4_address: 172.23.0.2
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+          cpus: "0.25"
+
   # VPN egress for the scanning containers (worker, zap, screenshotter) - see
   # the worker/zap/screenshotter network_mode overrides below, which join
   # this container's network namespace instead of their own. gluetun's
@@ -107,8 +156,17 @@ services:
   # not just "on by default." Deliberately NOT a host-wide VPN: SSH and
   # Caddy/webui stay on the server's normal connection so management access
   # and the public site are unaffected either way.
+  #
+  # Image pinned by digest, not :latest - this deployment now depends on gluetun's custom-rules
+  # mechanism (/iptables/post-rules.txt, see volumes below), so the version must only change
+  # deliberately. The digest is the master build of 2026-10-19 (commit 156ccc2) - the exact build
+  # prod was already running as :latest when the pin was added, so pinning changed nothing about
+  # the VPN itself. Not the newest release tag, v3.41.3 (2026-07-30): that predates fixes made on
+  # master since, so pinning the release would have been a downgrade of the kill-switch
+  # behaviour. Bump by pulling a new digest, re-reading the post-rules section of gluetun's
+  # firewall code/wiki for changes, and re-running the post-deploy firewall checks.
   gluetun:
-    image: qmcgaw/gluetun:latest
+    image: qmcgaw/gluetun@sha256:c2ee4191762fca6b6a3c3359a731198a95d9c9af4db32d466e223bf3a84e779b
     cap_add:
       - NET_ADMIN
     devices:
@@ -123,34 +181,58 @@ services:
     # gluetun's own DNS_SERVER (on by default in the image - deliberately left on, see this
     # service's own comment above on fail-closed VPN DNS leak protection for real target
     # lookups) replaces name resolution for the whole shared network namespace it gives worker/
-    # zap/screenshotter - it has no idea what "central-server" is, a local Compose service name,
-    # not a real internet host. Confirmed live 2026-10-30: worker could resolve and reach
-    # central-server right after the stack first came up, then lost that ability outright after
-    # a plain gluetun restart (no recreation, identical env/image) - genuinely non-deterministic
-    # across restarts, not a one-off. /etc/hosts entries are checked by the system resolver
-    # before any nameserver query is attempted at all, regardless of gluetun's own DNS-server
-    # override, so this is reliable where depending on resolution timing isn't. Points at
-    # central-server's own pinned static IP (see docker-compose.yml's app_net/central-server
-    # comments) - needs to stay in sync if that ever changes.
+    # zap/screenshotter - it has no idea what a local Compose service name is, not being a real
+    # internet host. Confirmed live 2026-10-30: worker could resolve and reach central-server
+    # right after the stack first came up, then lost that ability outright after a plain gluetun
+    # restart (no recreation, identical env/image) - genuinely non-deterministic across restarts,
+    # not a one-off. /etc/hosts entries are checked by the system resolver before any nameserver
+    # query is attempted at all, regardless of gluetun's own DNS-server override, so this is
+    # reliable where depending on resolution timing isn't. The containers sharing this namespace
+    # share this /etc/hosts too.
+    #
+    # It used to map "central-server" to central-server's pinned app_net address. Since the
+    # worker-gateway change it maps only "worker-gateway" to that container's pinned worker_net
+    # address (the workers' CENTRAL_SERVER_URL, above). Must stay in sync with
+    # worker-gateway's ipv4_address and with gluetun/post-rules.txt.
     extra_hosts:
-      - "central-server:172.20.0.10"
-    # app_net gets an explicit pin here too (.5, distinct from central-server's .10) - gluetun
-    # has no dependency ordering forcing it to start after central-server, so without an
-    # explicit address it can simply win the race for whatever IP IPAM hands out first on a
-    # fresh network (confirmed live: it grabbed central-server's own .2 pin before central-
-    # server's request was honored, when neither address was explicit). Pinning both removes
-    # the race entirely rather than relying on allocation order.
+      - "worker-gateway:172.23.0.2"
+    # Custom firewall rules, run by gluetun after its own (see the file's header for the exact
+    # semantics, checked against gluetun's source for the pinned image). They close what network
+    # detachment alone leaves open inside this namespace: the host at the worker_net bridge
+    # gateway, the gateway from any uid but the worker's, the other sidecars' loopback ports from
+    # Chromium and ZAP, and private ranges through tun0. A rule error stops gluetun from starting,
+    # which takes the whole namespace offline - fail closed, never "running without the rules".
+    volumes:
+      - ./gluetun/post-rules.txt:/iptables/post-rules.txt:ro
+    # worker_net ONLY. gluetun used to be attached to app_net (pinned .5), scan_net,
+    # screenshot_net and targets_net, and its firewall automatically ACCEPTs output to every
+    # subnet it is attached to - so every process in this namespace could reach central-server's
+    # full HTTP surface, webui, postfix and Caddy on app_net, and the host via each bridge
+    # gateway. In this file scan_net/screenshot_net/targets_net had no other members anyway (zap
+    # and the screenshotter live inside this namespace, juice-shop is dev-fixtures only), and
+    # app_net is now reached only through worker-gateway. gluetun is defined only in this file,
+    # so this plain mapping is its complete network list - no !override needed. worker_net is not
+    # internal: gluetun's only default route, to the Mullvad endpoint on UDP 51820, goes out
+    # through it. Pinned .3 for the same IPAM-race reason the app_net pin existed, and because the
+    # gateway's address is pinned on the same /29.
     networks:
-      app_net:
-        ipv4_address: 172.20.0.5
-      scan_net:
-      screenshot_net:
-      targets_net:
+      worker_net:
+        ipv4_address: 172.23.0.3
     deploy:
       resources:
         limits:
           memory: 256M
           cpus: "0.5"
+
+# worker_net: just worker-gateway (.2) and gluetun (.3), with Docker's bridge gateway - the host -
+# at .1. A /29 leaves no room for anything to join it by accident. Before first deploy, confirm
+# no existing Docker network on the host overlaps 172.23.0.0/29 (see the deploy notes); Docker
+# refuses to create an overlapping network rather than misrouting.
+networks:
+  worker_net:
+    ipam:
+      config:
+        - subnet: 172.23.0.0/29
 
 volumes:
   caddy_data:

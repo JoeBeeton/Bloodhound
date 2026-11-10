@@ -1,0 +1,70 @@
+# Extra firewall rules for the gluetun VPN namespace (docker-compose.prod.yml mounts this file at
+# /iptables/post-rules.txt). Everything in that namespace shares one network stack: gluetun, the
+# three workers and their child tools (katana, nuclei, naabu, zgrab2, subfinder), ZAP, and the
+# browserless/Chromium screenshotter. Several of those connect wherever untrusted content tells
+# them to, so the network - not each tool's own filtering - has to refuse internal destinations.
+#
+# HOW GLUETUN READS THIS FILE (checked against gluetun's source, internal/firewall/iptables/
+# iptables.go RunUserPostRules, on master as of 2026-11-07, three weeks after the pinned build, and its wiki,
+# setup/options/firewall.md "Custom iptables rules"):
+#   - Read once, when gluetun enables its firewall at startup, after all of its own rules.
+#   - Only lines starting exactly with "iptables " or "ip6tables " are run; everything else -
+#     these comments, blank lines, and any line with leading whitespace - is skipped.
+#   - A line is split on whitespace and exec'd directly: no shell, so no quoting, no inline
+#     comments, no variables.
+#   - If any rule fails, gluetun rolls the whole firewall back and exits with an error. That is
+#     fail-closed: the workers, ZAP and Chromium lose all networking (they share gluetun's
+#     namespace) rather than running without these rules. An "ip6tables" line on a host without
+#     ip6tables support also fails this way ("ip6tables is required").
+#
+# ORDERING: gluetun's own OUTPUT chain is policy DROP followed by ACCEPTs (loopback, established,
+# one "from me to <subnet>" rule per attached Docker network, the WireGuard endpoint, tun0). An
+# appended rule would come after those ACCEPTs and never be reached, so every rule here is
+# INSERTED at an explicit position: "-I OUTPUT 1", "-I OUTPUT 2", ... Lines are applied in file
+# order, so the top of the chain ends up in exactly the order written below. (Plain "-I OUTPUT"
+# without a number would put each line ABOVE the previous one, reversing the order.)
+#
+# UIDS: worker JVM and its child tools run as 10001 (worker/Dockerfile), ZAP as 1000
+# (zaproxy/zap-stable's "zap" user), browserless/Chromium as 999 ("blessuser"). The owner match
+# only works because each is distinct - the worker used to be 1000, the same as ZAP. Root (gluetun
+# itself, and container healthchecks run by Docker as each image's own user) is not restricted
+# here beyond the address rules.
+#
+# ADDRESSES: 172.23.0.0/29 is worker_net, 172.23.0.2 is worker-gateway, 172.23.0.1 is the Docker
+# bridge gateway, i.e. the host itself (docker-compose.prod.yml). Keep in sync if those change.
+
+# --- Loopback: the namespace's services all listen on 127.0.0.1/::1 -------------------------
+# 3000 browserless, 8000 gluetun control server, 8080 ZAP API, 8081-8083 worker actuators,
+# 9999 gluetun health server, 8888/8388 gluetun's HTTP/Shadowsocks proxies (off today).
+# Chromium may reach none of them except its own 3000.
+iptables -I OUTPUT 1 -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+# ZAP may reach none of them except its own 8080.
+iptables -I OUTPUT 2 -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+
+# --- worker_net: only the worker uid, only the job gateway's one port -------------------------
+iptables -I OUTPUT 3 -d 172.23.0.2/32 -p tcp --dport 8080 -m owner --uid-owner 10001 -j ACCEPT
+# Packets of a connection the rule above already admitted that carry no socket owner (the
+# kernel's own final ACK in TIME_WAIT, a RST) must not hit the REJECT below.
+iptables -I OUTPUT 4 -d 172.23.0.0/29 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+# Everything else on worker_net: the gateway's other ports, the gateway from any other uid
+# (Chromium, ZAP, root), and the host itself at 172.23.0.1 (sshd and anything else it listens
+# on). The WireGuard endpoint is routed VIA 172.23.0.1 but never addressed TO it, so the tunnel
+# is unaffected.
+iptables -I OUTPUT 5 -d 172.23.0.0/29 -j REJECT
+
+# --- tun0: private ranges must not be reached through the tunnel either -----------------------
+# gluetun accepts everything out of tun0, and the VPN provider's own internal network
+# (Mullvad uses 10.64.0.0/10 for its resolvers and gateways) is reachable that way. Nothing a
+# scan legitimately targets lives in these ranges - SafeAddressValidator refuses all of them.
+iptables -I OUTPUT 6 -o tun0 -d 10.0.0.0/8 -j REJECT
+iptables -I OUTPUT 7 -o tun0 -d 172.16.0.0/12 -j REJECT
+iptables -I OUTPUT 8 -o tun0 -d 192.168.0.0/16 -j REJECT
+iptables -I OUTPUT 9 -o tun0 -d 100.64.0.0/10 -j REJECT
+iptables -I OUTPUT 10 -o tun0 -d 169.254.0.0/16 -j REJECT
+
+# --- IPv6: ::1 is a second loopback the IPv4 rules above don't cover ---------------------------
+# Spring Boot, gluetun's servers and browserless all accept connections on [::1] as well.
+ip6tables -I OUTPUT 1 -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+ip6tables -I OUTPUT 2 -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+ip6tables -I OUTPUT 3 -o tun0 -d fc00::/7 -j REJECT
+ip6tables -I OUTPUT 4 -o tun0 -d fe80::/10 -j REJECT

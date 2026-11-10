@@ -7,6 +7,7 @@ import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -65,11 +66,18 @@ import org.slf4j.LoggerFactory;
  * org.freedonia.bloodhound.worker.modules.SensitiveEnvironment#scrub} removes those before start.
  * The separate dial-pinning gap the same review raised (nuclei resolves {@code hostname} itself,
  * after the {@link SafeAddressValidator} check below runs, so a rebind between the two is
- * possible) is not fixed here: nuclei needs the hostname, not a pre-resolved address, for correct
- * SNI/Host-header behavior against name-based virtual hosting (see this class's own top-level
- * doc), and no nuclei flag was found that pins the dial address while preserving that. Taking
- * this subprocess off {@code app_net} remains the robust fix for the SSRF class of risk; that is
- * a larger infrastructure change, not done here.
+ * possible) cannot be closed by pinning: nuclei needs the hostname, not a pre-resolved address,
+ * for correct SNI/Host-header behavior against name-based virtual hosting (see this class's own
+ * top-level doc). It is instead closed at nuclei's own dial layer by {@code -lna}
+ * ({@code -restrict-local-network-access}, present in the pinned v3.11.1): per nuclei's source, the
+ * flag adds ProjectDiscovery's private/loopback/link-local/reserved deny ranges to the network
+ * policy of its shared dialer, which checks the address it is about to connect to - after nuclei's
+ * own resolution - on every connection for the whole run, so a mid-scan rebind to an internal
+ * address is refused at connect time. An earlier version of this comment
+ * said no such flag existed; that was wrong. It is still the tool's own filtering, so it is backed
+ * by the network layer: in production the worker runs in the VPN namespace, which since the
+ * worker-gateway change has no route to app_net and drops private destinations in iptables (see
+ * docker-compose.prod.yml and gluetun/post-rules.txt).
  */
 public class NucleiFetcher {
 
@@ -149,6 +157,48 @@ public class NucleiFetcher {
         }
     }
 
+    /**
+     * nuclei's argv for one scan - pure and package-visible so the safety-relevant flags
+     * ({@code -lna}, {@code -no-interactsh}, the {@code -etags} floor) are pinned by a unit test
+     * rather than only by reading this file. {@code hostname} has already passed
+     * {@link #scanJsonLines}'s leading-dash and SSRF checks by the time this is called.
+     */
+    static List<String> command(String hostname) {
+        return List.of(
+                "nuclei",
+                "-target", hostname,
+                "-jsonl",
+                "-silent",
+                "-omit-raw",
+                "-no-color",
+                "-disable-update-check",
+                "-t", TEMPLATES_DIR,
+                "-etags", "dos,fuzz,javascript,code,headless",
+                // A security review found nuclei's full template corpus includes OAST/blind-
+                // injection templates that, absent this flag, auto-provision a random subdomain on
+                // ProjectDiscovery's own public Interactsh servers (oast.pro/oast.fun/etc.) and poll
+                // it for callbacks - meaning every deep scan run against a real, possibly sensitive
+                // customer target was silently sending that target's hostname/IP association to a
+                // third party. -no-interactsh disables OAST-based detection entirely rather than
+                // pointing at a self-hosted instance (a real follow-up, but a new always-on service
+                // this stack would need to run and keep reachable from the worker - out of scope for
+                // closing the actual leak here).
+                "-no-interactsh",
+                // -restrict-local-network-access: refuse to connect to private, loopback,
+                // link-local and other reserved ranges, checked by nuclei's dialer against the
+                // address it actually resolved - not just IP literals in the target. This is what
+                // binds the DNS-rebinding window that SafeAddressValidator's one-time check above
+                // cannot (see the class doc). Verified present in the pinned v3.11.1 (`nuclei -h`).
+                "-lna",
+                "-timeout", "8",
+                "-rate-limit", "50",
+                "-c", "25",
+                // -H, not a shell string: one argv element ("Name: Value"), identifies every
+                // request nuclei's template engine fires the same way every other outbound
+                // request this platform makes does - see ScanUserAgent.
+                "-H", "User-Agent: " + ScanUserAgent.VALUE);
+    }
+
     public String scanJsonLines(String hostname) throws ScanModuleException {
         // hostname reaches here as "-target", hostname in argv below - ProcessBuilder(List<String>)
         // isn't shell-interpreted, so classic ';'/backtick shell injection isn't possible, but a value
@@ -170,33 +220,7 @@ public class NucleiFetcher {
         }
         requireReachable(hostname);
 
-        ProcessBuilder pb = new ProcessBuilder(
-                "nuclei",
-                "-target", hostname,
-                "-jsonl",
-                "-silent",
-                "-omit-raw",
-                "-no-color",
-                "-disable-update-check",
-                "-t", TEMPLATES_DIR,
-                "-etags", "dos,fuzz,javascript,code,headless",
-                // A security review found nuclei's full template corpus includes OAST/blind-
-                // injection templates that, absent this flag, auto-provision a random subdomain on
-                // ProjectDiscovery's own public Interactsh servers (oast.pro/oast.fun/etc.) and poll
-                // it for callbacks - meaning every deep scan run against a real, possibly sensitive
-                // customer target was silently sending that target's hostname/IP association to a
-                // third party. -no-interactsh disables OAST-based detection entirely rather than
-                // pointing at a self-hosted instance (a real follow-up, but a new always-on service
-                // this stack would need to run and keep reachable from the worker - out of scope for
-                // closing the actual leak here).
-                "-no-interactsh",
-                "-timeout", "8",
-                "-rate-limit", "50",
-                "-c", "25",
-                // -H, not a shell string: one argv element ("Name: Value"), identifies every
-                // request nuclei's template engine fires the same way every other outbound
-                // request this platform makes does - see ScanUserAgent.
-                "-H", "User-Agent: " + ScanUserAgent.VALUE);
+        ProcessBuilder pb = new ProcessBuilder(command(hostname));
         SensitiveEnvironment.scrub(pb.environment());
         Process process = null;
         try {
