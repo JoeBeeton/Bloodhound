@@ -32,6 +32,29 @@ class NucleiFetcherTest {
     }
 
     /**
+     * -lna makes nuclei's own dialer refuse private/loopback/reserved destinations after its own
+     * DNS resolution - the only thing that binds a rebind during the long scan, since the Java
+     * check runs once up front. Pinned here so it can't be dropped silently in a refactor.
+     */
+    @Test
+    void command_restrictsLocalNetworkAccess() {
+        assertThat(NucleiFetcher.command("example.com")).contains("-lna");
+    }
+
+    @Test
+    void command_keepsTheOtherSafetyFlagsAndTheTarget() {
+        var argv = NucleiFetcher.command("example.com");
+        assertThat(argv.get(0)).isEqualTo("nuclei");
+        assertThat(argv).containsSubsequence("-target", "example.com");
+        assertThat(argv).contains("-no-interactsh", "-disable-update-check");
+        assertThat(argv).containsSubsequence("-etags", "dos,fuzz,javascript,code,headless");
+        assertThat(argv).containsSubsequence("-t", "/opt/nuclei-templates");
+        // -dr (disable redirects) is deliberately NOT passed: templates legitimately follow
+        // redirects, and -lna already applies to every redirected connection.
+        assertThat(argv).doesNotContain("-dr", "-disable-redirects");
+    }
+
+    /**
      * The fatal line nuclei actually printed for two weeks while every scan reported 0 findings - it is
      * always the last thing on stderr, so a bounded tail must keep it even after arbitrary earlier noise.
      */

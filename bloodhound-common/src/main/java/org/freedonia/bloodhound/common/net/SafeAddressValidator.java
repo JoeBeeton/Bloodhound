@@ -234,6 +234,59 @@ public final class SafeAddressValidator {
     }
 
     /**
+     * The fail-closed counterpart to {@link #requireSafeIfResolvable}: identical, except that a
+     * hostname which does not resolve is refused too. "Does not resolve, so it can't be unsafe"
+     * holds only when this JVM is the one that will connect, by the same name, through the same
+     * resolver. It does not hold when the name is handed to a different program that parses and
+     * resolves it its own way - the browserless/Chromium sidecar is the concrete case
+     * (TyposquatScreenshotter): Java's resolver treats {@code 0x7f.1} as an ordinary DNS name that
+     * fails to resolve, while Chromium's URL parser reads the very same string as the IPv4 literal
+     * 127.0.0.1. A name the check could not see the destination of must not be handed on.
+     */
+    public static void requireResolvableAndSafe(String hostname) throws IOException {
+        if (isAllowlisted(hostname)) {
+            return;
+        }
+        InetAddress[] addresses;
+        try {
+            addresses = InetAddress.getAllByName(hostname);
+        } catch (UnknownHostException e) {
+            throw new IOException(hostname + " does not resolve - refusing to hand it to a program that resolves it independently", e);
+        }
+        for (InetAddress address : addresses) {
+            if (isUnsafeToConnect(address)) {
+                throw new IOException(
+                        hostname + " resolves to a private/loopback/reserved address - refusing to connect");
+            }
+        }
+    }
+
+    /**
+     * True if {@code host}'s last label (ignoring one trailing dot) is all decimal digits, or is a
+     * {@code 0x}-prefixed hex number - the WHATWG URL Standard's "ends in a number" test. Browsers
+     * (and libc's {@code inet_aton}) parse any such host as an IPv4 address, with per-part octal
+     * and hex and the 1-to-4-part shorthand forms, so {@code 012.0.0.5} is 10.0.0.5 to Chromium.
+     * {@code java.net.InetAddress} disagrees: it reads that same string as the decimal 12.0.0.5
+     * (a public address, so it passes {@link #isSafeToConnect}), and treats {@code 0x7f.1} as a DNS
+     * name. No real public suffix is numeric, so such a value is never a legitimate hostname, and
+     * refusing it outright is safer than trying to replicate every parser's IPv4 dialect.
+     */
+    public static boolean endsInANumber(String host) {
+        if (host == null || host.isEmpty()) {
+            return false;
+        }
+        String h = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+        String last = h.substring(h.lastIndexOf('.') + 1).toLowerCase(Locale.ROOT);
+        if (last.isEmpty()) {
+            return false;
+        }
+        if (last.chars().allMatch(c -> c >= '0' && c <= '9')) {
+            return true;
+        }
+        return last.startsWith("0x") && last.substring(2).chars().allMatch(c -> Character.digit(c, 16) >= 0);
+    }
+
+    /**
      * Resolves {@code hostname} once and returns the specific address a caller should then
      * connect to directly, instead of handing back a bare "yes it's currently fine" and letting
      * the caller re-resolve independently at connect time - a security review flagged that

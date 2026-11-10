@@ -89,6 +89,33 @@ class KatanaCliSourceTest {
     }
 
     @Test
+    void commandExcludesPrivateIps() {
+        // Seed-only in katana v1.7.0 (see KatanaCliSource#isUnsafeToScan's doc) - pinned anyway so
+        // it isn't dropped by accident.
+        assertThat(new KatanaCliSource().command(ROOT)).containsSubsequence("-e", "private-ips");
+    }
+
+    @Test
+    void commandDoesNotDisableRedirects() {
+        // Most sites redirect the apex to www/HTTPS; -dr would make the crawl find nothing.
+        assertThat(new KatanaCliSource().command(ROOT)).doesNotContain("-dr", "-disable-redirects");
+    }
+
+    @Test
+    void commandSeedsTheValidatedApexOverHttps() {
+        assertThat(new KatanaCliSource().command(ROOT)).containsSubsequence("katana", "-u", "https://example.com/");
+    }
+
+    @Test
+    void crawlScopeRegexRejectsIpLiteralsAndInternalNames() {
+        String regex = KatanaCliSource.crawlScopeRegex("example.com");
+        assertThat("http://172.20.0.10:8080/swagger-ui/index.html".matches(regex)).isFalse();
+        assertThat("http://localhost:8080/".matches(regex)).isFalse();
+        assertThat("http://central-server:8080/".matches(regex)).isFalse();
+        assertThat("http://example.com.172.20.0.10.nip.io/".matches(regex)).isFalse();
+    }
+
+    @Test
     void crawlScopeRegexMatchesTheApexAndItsSubdomains() {
         String regex = KatanaCliSource.crawlScopeRegex("example.com");
         assertThat("https://example.com/".matches(regex)).isTrue();

@@ -187,13 +187,42 @@ class TargetControllerTest {
         assertThat(results.get(2).created()).isFalse();
         assertThat(results.get(2).error()).contains("valid domain name");
 
-        // An IP literal in loopback range - the same SSRF guard create() applies via
-        // rejectUnsafeHostname, exercised here through its shared underlying check.
-        // requireSafeIfResolvable recognizes IP literals directly with no DNS resolution needed,
-        // so this is deterministic in a unit test unlike a real hostname would be.
+        // An IP literal in loopback range. This used to reach the SSRF guard (and fail with
+        // "private, loopback, or reserved"); HostnamePattern now refuses any value whose final
+        // label is numeric, so a bare IPv4 literal is rejected one step earlier, by the shape
+        // check, before any resolution is attempted. Either way it is never inserted.
         assertThat(results.get(3).hostname()).isEqualTo("127.0.0.1");
         assertThat(results.get(3).created()).isFalse();
-        assertThat(results.get(3).error()).contains("private, loopback, or reserved");
+        assertThat(results.get(3).error()).contains("valid domain name");
+        verify(targetRepository, never()).insert(orgId, "127.0.0.1", "OWN");
+    }
+
+    @Test
+    void createBulk_hostnamesEndingInANumber_rejectedByTheShapeCheck_neverInserted() {
+        // 012.0.0.5 is the octal-looking case: Java's resolver reads it as the public 12.0.0.5, so
+        // the SSRF guard alone would have passed it, while Chromium reads it as 10.0.0.5.
+        TargetController controller = controller(100);
+        when(targetRepository.countActiveByOrganization(orgId)).thenReturn(0);
+        when(targetRepository.insert(orgId, "10.0.0.1.example.com", "OWN"))
+                .thenReturn(target(UUID.randomUUID(), "10.0.0.1.example.com"));
+
+        ResponseEntity<?> response = controller.createBulk(
+                new BulkCreateTargetsRequest(List.of("012.0.0.5", "0x7f.1", "foo.0x7f", "10.0.0.1.example.com"), "OWN"),
+                admin);
+
+        @SuppressWarnings("unchecked")
+        List<TargetController.BulkCreateTargetResult> results =
+                (List<TargetController.BulkCreateTargetResult>) response.getBody();
+        assertThat(results).hasSize(4);
+        for (int i = 0; i < 3; i++) {
+            assertThat(results.get(i).created()).isFalse();
+            assertThat(results.get(i).error()).contains("valid domain name");
+        }
+        // A numeric label that isn't the last one is an ordinary hostname.
+        assertThat(results.get(3).created()).isTrue();
+        verify(targetRepository, never()).insert(orgId, "012.0.0.5", "OWN");
+        verify(targetRepository, never()).insert(orgId, "0x7f.1", "OWN");
+        verify(targetRepository, never()).insert(orgId, "foo.0x7f", "OWN");
     }
 
     @Test

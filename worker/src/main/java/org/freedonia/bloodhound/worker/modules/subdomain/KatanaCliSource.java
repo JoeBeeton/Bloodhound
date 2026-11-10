@@ -32,10 +32,12 @@ import org.springframework.stereotype.Component;
  * technique, not this one.
  *
  * <p>{@code -fs rdn} keeps katana's own crawl recursion inside the root domain, but it still
- * reports (fetches and emits a record for) plenty of genuinely out-of-scope hosts it links to
+ * reports (emits a record for) plenty of genuinely out-of-scope hosts it links to
  * (fonts.googleapis.com, facebook.com, etc.) without following them further - confirmed live,
  * this is not a scoping bug on katana's side to rely on, so {@link #inScope} does the actual
- * filtering here rather than trusting every reported hostname.
+ * filtering here rather than trusting every reported hostname. (That live check could not tell
+ * "fetched" from "merely reported"; per katana v1.7.0's source, an out-of-scope URL is reported
+ * without being requested - see {@link #isUnsafeToScan}'s doc for the SSRF side of this.)
  *
  * <p>{@code -ct 45s} (crawl-duration) is katana's own wall-clock cap, comfortably inside
  * {@link ExternalCliSubdomainSource}'s shared 75s hard-kill watchdog - a real crawl's runtime
@@ -59,16 +61,32 @@ public class KatanaCliSource extends ExternalCliSubdomainSource {
      * address only at creation time (central-server), and DNS can point somewhere else by the
      * time a scan actually runs (rebinding). {@link #isUnsafeToScan} now closes that one directly,
      * the same {@link SafeAddressValidator} gate every other direct-subprocess/HTTP-fetching
-     * module in this codebase already has. Second, and not fully closed by anything below: -fs
-     * rdn (see the class doc above) only bounds which hosts katana *recurses into* - it still
-     * performs the fetch for an out-of-scope URL it discovers mid-crawl (the class doc's own
-     * fonts.googleapis.com/facebook.com example), and the worker container shares app_net with
-     * central-server, so that fetch can in principle reach the control plane. {@code -cs} below is
-     * katana's own documented "in scope url regex to be followed" mechanism, added as defense in
-     * depth - but ProjectDiscovery's docs don't state whether it gates the fetch itself or only
-     * what's followed afterward, and this review had no katana binary available to verify that
-     * empirically. The actually robust fix is taking this subprocess off app_net entirely; that is
-     * a larger infrastructure change, not done here.
+     * module in this codebase already has.
+     *
+     * <p>Second: katana resolves and connects to every URL it crawls itself, so this one-time
+     * check cannot bind what it fetches mid-crawl. Read against katana v1.7.0's source (the
+     * version pinned in the Dockerfile), the picture is:
+     * <ul>
+     *   <li>{@code -cs}/{@code -fs rdn} DO gate the fetch, not just recursion: the crawler drops
+     *       an out-of-scope URL both before queueing it and again before requesting it. So an IP
+     *       literal such as {@code http://172.20.0.10:8080/} is never crawled - it isn't a
+     *       subdomain of the target.
+     *   <li>But an in-scope NAME is fetched wherever it resolves (an attacker's
+     *       {@code int.attacker.example} with an A record pointing at an internal address passes
+     *       the regex), and HTTP redirects are followed with no scope or address check at all.
+     *   <li>{@code -e private-ips} (passed in {@link #command}) does not fix either: in v1.7.0
+     *       katana applies that network policy only to the seed URL(s) given on the command line,
+     *       not to anything discovered while crawling, and not to redirects. It is kept because
+     *       it costs nothing and covers the seed if the Java check above is ever bypassed, and
+     *       because later katana versions may apply it more widely - but it must not be read as
+     *       an SSRF control for the crawl.
+     * </ul>
+     * The control that actually binds katana is the network: in production the worker runs inside
+     * the VPN namespace, which since the worker-gateway change has no interface on app_net and
+     * drops private destinations in iptables, so the only internal service it can reach is the
+     * job API through worker-gateway (see docker-compose.prod.yml and gluetun/post-rules.txt).
+     * {@code -dr} (disable redirects) is deliberately not passed: most sites redirect the apex to
+     * {@code www} or to HTTPS, and the crawl would find nothing.
      */
     @Override
     protected boolean isUnsafeToScan(String rootDomain) {
@@ -88,6 +106,9 @@ public class KatanaCliSource extends ExternalCliSubdomainSource {
                 "-jc",
                 "-fs", "rdn",
                 "-cs", crawlScopeRegex(rootDomain),
+                // Applied by katana v1.7.0 to the seed URL only - see isUnsafeToScan's doc for what
+                // this does and does not cover.
+                "-e", "private-ips",
                 "-silent",
                 "-j",
                 "-or",
@@ -99,8 +120,8 @@ public class KatanaCliSource extends ExternalCliSubdomainSource {
     }
 
     /**
-     * Pure and unit-testable on its own, independent of whether katana's {@code -cs} actually
-     * gates the fetch (see {@link #isUnsafeToScan}'s doc) - this is katana's own regex dialect
+     * Pure and unit-testable on its own (katana's {@code -cs} gates the fetch itself, see {@link
+     * #isUnsafeToScan}'s doc) - this is katana's own regex dialect
      * (Go RE2), not {@code java.util.regex}, so the domain is hand-escaped rather than via {@code
      * Pattern.quote} (whose {@code \Q...\E} wrapper RE2 does not understand).
      */
