@@ -334,4 +334,77 @@ class TechDecisionLogicTest {
         List<String> found = names(TechDecisionLogic.decide(new TechFetchResult(Map.of(), List.of(), body)));
         assertThat(found).doesNotContain("WordPress Plugin: contact-form-7");
     }
+
+    // ---- Regex time bounds. A security review measured the unbounded forms of the "?ver="
+    // patterns going quadratic (and worse) on a crafted page, in a call that cannot be
+    // interrupted. The inputs below are the review's, sized to the 300 KB homepage cap; the
+    // originals took tens of seconds on them.
+
+    private static long millisToDecide(String body) {
+        TechFetchResult result = new TechFetchResult(Map.of(), List.of(), body);
+        long start = System.nanoTime();
+        TechDecisionLogic.decide(result);
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    @Test
+    void adversarialBody_pluginPrefixRepeatedThenThousandsOfQuestionMarks_completesInMilliseconds() {
+        TechDecisionLogic.decide(new TechFetchResult(Map.of(), List.of(), "warm-up wp-content/plugins/x/a.js?ver=1.0"));
+        String prefix = "wp-content/plugins/x/";
+        String body = prefix.repeat(250_000 / prefix.length()) + "?".repeat(50_000);
+
+        assertThat(millisToDecide(body)).isLessThan(1_000);
+        assertThat(millisToDecide(body.replace("plugins", "themes"))).isLessThan(1_000);
+    }
+
+    @Test
+    void adversarialBody_otherShapesOfTheSameAttack_completeInMilliseconds() {
+        TechDecisionLogic.decide(new TechFetchResult(Map.of(), List.of(), "warm-up /jquery.js?ver=1.0 /bootstrap.css?ver=1.0"));
+        // Each prefix immediately followed by a long "?"-run, repeated: the worst case for a
+        // bounded path followed by a bounded query, if the two could still overlap.
+        String pluginThenQuery = ("wp-content/plugins/x/" + "?".repeat(280)).repeat(1_000);
+        // The script-filename patterns (jQuery, Bootstrap) share the same "?...ver=" tail.
+        String jquery = "/jquery.min.js?".repeat(300_000 / 15);
+        String bootstrap = "/bootstrap.bundle.min.css?x".repeat(300_000 / 27);
+        // No whitespace at all: one 300 KB "token" for every \\S scan.
+        String noSpaces = "wp-content/themes/t/" + "a".repeat(150_000) + "?" + "b".repeat(150_000);
+
+        assertThat(millisToDecide(pluginThenQuery)).isLessThan(1_000);
+        assertThat(millisToDecide(jquery)).isLessThan(1_000);
+        assertThat(millisToDecide(bootstrap)).isLessThan(1_000);
+        assertThat(millisToDecide(noSpaces)).isLessThan(1_000);
+    }
+
+    @Test
+    void boundedVersionPatterns_stillMatchLongButRealisticAssetUrls() {
+        // Detection must not have changed on legitimate input: a deep asset path and a query
+        // string with several parameters ahead of ver=, both far longer than typical and still
+        // well inside the 300-character bounds.
+        String deepPath = "assets/build/js/frontend/blocks/".repeat(6) + "checkout.min.js"; // ~207 chars
+        String longQuery = "minify=1&cb=" + "a".repeat(200) + "&amp;ver=9.8.7";
+        String body = "<script src=\"/wp-content/plugins/woocommerce/" + deepPath + "?" + longQuery + "\"></script>"
+                + "<link href='/wp-content/themes/astra-child/" + deepPath + "?ver=4.6.6' rel='stylesheet'>"
+                + "<script src=\"/wp-includes/js/jquery/jquery.min.js?x=" + "b".repeat(250) + "&ver=3.7.1\"></script>"
+                + "<link href=\"/assets/bootstrap.min.css?theme=dark&ver=5.3.2\">";
+
+        List<Technology> found = TechDecisionLogic.decide(new TechFetchResult(Map.of(), List.of(), body));
+
+        assertThat(found).anyMatch(t -> t.name().equals("WordPress Plugin: woocommerce") && "9.8.7".equals(t.version()));
+        assertThat(found).anyMatch(t -> t.name().equals("WordPress Theme: astra-child") && "4.6.6".equals(t.version()));
+        assertThat(found).anyMatch(t -> t.name().equals("jQuery") && "3.7.1".equals(t.version()));
+        assertThat(found).anyMatch(t -> t.name().equals("Bootstrap") && "5.3.2".equals(t.version()));
+    }
+
+    @Test
+    void versionIsNotPickedUpAcrossAttributeOrWhitespaceBoundaries_sameAsBefore() {
+        // The path stretch stops at a quote or whitespace and the query stretch at whitespace,
+        // exactly as the unbounded patterns did - a "ver=" belonging to a different attribute
+        // or a different tag is not this plugin's version.
+        String body = "<script src=\"/wp-content/plugins/akismet/a.js\" data-x=\"?ver=1.2.3\"></script>"
+                + "<script src=\"/wp-content/plugins/jetpack/b.js?cb=1 ver=4.5.6\"></script>";
+
+        List<Technology> found = TechDecisionLogic.decide(new TechFetchResult(Map.of(), List.of(), body));
+
+        assertThat(names(found)).doesNotContain("WordPress Plugin: akismet", "WordPress Plugin: jetpack");
+    }
 }

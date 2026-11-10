@@ -54,6 +54,9 @@ public class GithubSecretLeakFetcher {
     private static final int MAX_FILE_RESPONSE_BYTES = 1_000_000;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
+    /** Connect + headers + body for one GitHub API call (up to 2 MB of search results) - {@link #TIMEOUT} only bounds the wait for headers, see SafeHttpGet#send. */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(30);
+
     private final RestClient centralServerClient;
     private final String workerId;
     private final HttpClient githubClient = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
@@ -118,7 +121,7 @@ public class GithubSecretLeakFetcher {
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = githubClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(githubClient, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         String body = SafeHttpGet.readCappedUtf8(response.body(), MAX_SEARCH_RESPONSE_BYTES);
         if (response.statusCode() != 200) {
             log.warn("github code search for {} returned HTTP {}: {}", rootDomain, response.statusCode(), body);
@@ -137,7 +140,7 @@ public class GithubSecretLeakFetcher {
                     .header("X-GitHub-Api-Version", "2022-11-28")
                     .GET()
                     .build();
-            HttpResponse<InputStream> response = githubClient.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> response = SafeHttpGet.send(githubClient, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
             String body = SafeHttpGet.readCappedUtf8(response.body(), MAX_FILE_RESPONSE_BYTES);
             if (response.statusCode() != 200) {
                 return null;

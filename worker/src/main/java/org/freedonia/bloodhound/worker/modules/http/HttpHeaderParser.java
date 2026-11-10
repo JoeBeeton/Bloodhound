@@ -18,7 +18,15 @@ public final class HttpHeaderParser {
 
     // Flags a banner disclosing a version number (e.g. "Apache/2.4.41",
     // "PHP/7.4.3"); a bare product name with no version is left alone.
-    private static final Pattern VERSION_LIKE = Pattern.compile("\\d+\\.\\d+");
+    //
+    // "digit, dot, digit" - this was \d+\.\d+, which finds exactly the same banners (any match
+    // of either contains a match of the other; only find() is ever asked of it) but is quadratic
+    // on a long run of digits with no dot: every digit starts an attempt that runs to the end of
+    // the run before failing. The banner is the scanned host's own Server/X-Powered-By header,
+    // which the JDK client accepts at hundreds of kilobytes, and regex matching cannot be
+    // interrupted - found while checking every pattern in the worker for the shape a security
+    // review had flagged in TechDecisionLogic and SecretPatternScanner.
+    private static final Pattern VERSION_LIKE = Pattern.compile("\\d\\.\\d");
 
     public static List<RawFinding> parse(String hostname, FetchResult result) {
         List<RawFinding> findings = new ArrayList<>();

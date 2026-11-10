@@ -5,6 +5,7 @@ import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
+import java.io.Reader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -77,24 +78,57 @@ final class FtpAnonymousChecker {
         }
     }
 
+    /**
+     * Longest reply line accepted. The overall deadline above bounds how long the exchange can
+     * take; nothing bounded how much it could send in that time. {@code BufferedReader.readLine()}
+     * grows its buffer until it sees a line terminator, so a server on a scanned host that simply
+     * never sent one could push as many megabytes into this JVM's heap as fit through the socket
+     * in {@link #OVERALL_DEADLINE_MS} - enough, on a fast link, to take down a worker shared by
+     * every tenant. RFC 959 reply lines are a three-digit code and a short human-readable text;
+     * 4 KB is far beyond any real one. An over-long line is treated like any other malformed
+     * conversation: the check gives up and reports nothing.
+     */
+    static final int MAX_LINE_CHARS = 4096;
+
+    /** {@code BufferedReader.readLine()} with {@link #MAX_LINE_CHARS} enforced. Null at end of stream, like readLine. */
+    static String readLineCapped(Reader in) throws IOException {
+        StringBuilder line = new StringBuilder();
+        while (true) {
+            int c = in.read();
+            if (c < 0) {
+                return line.isEmpty() ? null : line.toString();
+            }
+            if (c == '\n') {
+                return line.toString();
+            }
+            if (c == '\r') {
+                continue; // FTP lines end CRLF; a bare CR inside a reply is not meaningful here
+            }
+            if (line.length() >= MAX_LINE_CHARS) {
+                throw new IOException("FTP reply line longer than " + MAX_LINE_CHARS + " characters");
+            }
+            line.append((char) c);
+        }
+    }
+
     private static String exchange(Socket socket) throws IOException {
         BufferedReader in =
                 new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII));
         PrintWriter out =
                 new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.US_ASCII), true);
 
-        in.readLine(); // 220 banner - not needed, just clears it off the wire
+        readLineCapped(in); // 220 banner - not needed, just clears it off the wire
 
         out.print("USER anonymous\r\n");
         out.flush();
-        String userResponse = in.readLine();
+        String userResponse = readLineCapped(in);
         if (userResponse == null || !userResponse.startsWith("331")) {
             return null; // server didn't even prompt for a password the normal way
         }
 
         out.print("PASS anonymous@example.com\r\n");
         out.flush();
-        String passResponse = in.readLine();
+        String passResponse = readLineCapped(in);
         if (passResponse != null && passResponse.startsWith("230")) {
             return "Anonymous FTP login succeeded: " + passResponse;
         }

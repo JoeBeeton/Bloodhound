@@ -87,6 +87,23 @@ bloodhound:
   jobqueue:
     lease-minutes: ${JOBQUEUE_LEASE_MINUTES:5}
     reaper-interval-ms: ${JOBQUEUE_REAPER_INTERVAL_MS:30000}
+    # The longest one worker may hold one job (measured from scan_jobs.claimed_at) before it is
+    # reaped REGARDLESS of heartbeats - see ScanJobRepository#reapOverdueJobs. The lease above
+    # only catches a worker that has gone silent; a heartbeat proves the worker's JVM is alive,
+    # not that the job is progressing, so a job hung on a hostile target used to keep its lease
+    # forever. Workers now abandon such a job themselves at a per-module deadline; this is the
+    # backstop for a worker that fails to.
+    #
+    # MUST stay longer than the largest per-job deadline any worker is configured with, plus
+    # that worker's grace period, plus margin (JobClaimService.MAX_RUN_MARGIN_SECONDS, 5 min) -
+    # otherwise it reaps legitimately long scans out from under healthy workers. The worker side
+    # is bloodhound.worker.job-deadline.* in worker/src/main/resources/application.yml; its
+    # largest shipped value is PORT_SCAN_DEEP's 45m (+30s grace), hence 60 here. Two things keep
+    # the pair from drifting silently: the worker module's JobDeadlineDefaultsTest fails the
+    # build if the shipped defaults stop satisfying this, and every worker reports its largest
+    # deadline on each claim so JobClaimService logs a MISCONFIGURATION warning if an override
+    # in a deployment breaks it.
+    max-run-minutes: ${JOBQUEUE_MAX_RUN_MINUTES:60}
   saml:
     # Must be the address the *browser* uses to reach central-server (not the
     # container-network hostname) - it's embedded in the AuthnRequest as the

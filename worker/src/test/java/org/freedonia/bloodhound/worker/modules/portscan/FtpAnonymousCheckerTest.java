@@ -105,4 +105,54 @@ class FtpAnonymousCheckerTest {
     private static InetAddress loopback() throws IOException {
         return InetAddress.getByName("127.0.0.1");
     }
+
+    @Test
+    void serverStreamingMegabytesWithNoLineTerminator_isCutOffAtTheLineCap_notBuffered() throws Exception {
+        // The overall deadline bounded how LONG a hostile server could keep this going, but not
+        // how MUCH it could send meanwhile: BufferedReader.readLine() grows until it sees a
+        // newline. This server never sends one, as fast as the socket will take it. The check
+        // must give up at MAX_LINE_CHARS - promptly, rather than buffering until the watchdog
+        // closes the socket 15 seconds (and potentially gigabytes) later.
+        java.util.concurrent.atomic.AtomicLong bytesAccepted = new java.util.concurrent.atomic.AtomicLong();
+        try (ServerSocket serverSocket = new ServerSocket(0)) {
+            startFakeServer(serverSocket, client -> {
+                OutputStream out = client.getOutputStream();
+                byte[] block = new byte[64 * 1024];
+                java.util.Arrays.fill(block, (byte) 'x');
+                while (!client.isClosed()) {
+                    out.write(block);
+                    bytesAccepted.addAndGet(block.length);
+                }
+            });
+
+            long start = System.currentTimeMillis();
+            String result = FtpAnonymousChecker.checkAnonymousLogin(loopback(), serverSocket.getLocalPort());
+            long elapsedMs = System.currentTimeMillis() - start;
+
+            assertThat(result).isNull();
+            assertThat(elapsedMs).as("gave up at the line cap, not at the 15s overall deadline").isLessThan(5_000);
+        }
+    }
+
+    @Test
+    void readLineCapped_behavesLikeReadLine_forOrdinaryReplies() throws Exception {
+        java.io.Reader in = new java.io.StringReader("220 Welcome\r\n331 Password please\n\r\n230 last line, no terminator");
+
+        assertThat(FtpAnonymousChecker.readLineCapped(in)).isEqualTo("220 Welcome");
+        assertThat(FtpAnonymousChecker.readLineCapped(in)).isEqualTo("331 Password please");
+        assertThat(FtpAnonymousChecker.readLineCapped(in)).isEmpty();
+        assertThat(FtpAnonymousChecker.readLineCapped(in)).isEqualTo("230 last line, no terminator");
+        assertThat(FtpAnonymousChecker.readLineCapped(in)).isNull();
+    }
+
+    @Test
+    void readLineCapped_acceptsALineOfExactlyTheCap_andRejectsOneCharacterMore() throws Exception {
+        String atCap = "2".repeat(FtpAnonymousChecker.MAX_LINE_CHARS);
+
+        assertThat(FtpAnonymousChecker.readLineCapped(new java.io.StringReader(atCap + "\r\n"))).isEqualTo(atCap);
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> FtpAnonymousChecker.readLineCapped(new java.io.StringReader(atCap + "2\r\n")))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("longer than");
+    }
 }

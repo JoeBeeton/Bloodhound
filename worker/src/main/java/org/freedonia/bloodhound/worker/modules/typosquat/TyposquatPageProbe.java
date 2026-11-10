@@ -21,6 +21,14 @@ public class TyposquatPageProbe {
     private static final int MAX_BODY_BYTES = 256_000;
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
 
+    /**
+     * The whole fetch of one scheme: every redirect hop plus the capped body - see
+     * SafeHttpGet#send. Typosquat candidates are by construction domains somebody else
+     * registered, often with hostile intent, so "sends headers, then never finishes the body" is
+     * exactly the behaviour to expect from one. Under TyposquatChecker's 30s wait per candidate.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(25);
+
     /** Domain marketplaces / parking landers a parked domain redirects to. */
     static final List<String> MARKETPLACE_HOST_SUFFIXES = List.of(
             "sedo.com", "dan.com", "afternic.com", "atom.com", "squadhelp.com", "hugedomains.com",
@@ -65,6 +73,7 @@ public class TyposquatPageProbe {
                         client,
                         scheme + hostname + "/",
                         REQUEST_TIMEOUT,
+                        TOTAL_DEADLINE,
                         ScanUserAgent.VALUE,
                         HttpResponse.BodyHandlers.ofInputStream(),
                         MAX_REDIRECTS);

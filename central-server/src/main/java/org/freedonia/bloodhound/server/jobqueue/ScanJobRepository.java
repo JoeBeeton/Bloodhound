@@ -503,8 +503,11 @@ public class ScanJobRepository {
         };
     }
 
-    /** One job whose lease expired without a heartbeat/result - see {@link #reapExpiredLeases}. */
+    /** One job taken back from a worker by {@link #reapExpiredLeases} or {@link #reapOverdueJobs}. */
     public record ReapedJob(UUID jobId, UUID scanRunId, String newStatus, String workerId) {}
+
+    /** scan_jobs.error_detail / scan_job_attempts.error_detail for a job reaped by {@link #reapExpiredLeases}. */
+    public static final String LEASE_EXPIRED_DETAIL = "lease expired without heartbeat/result";
 
     /**
      * Resets or fails jobs whose lease expired without a heartbeat/result.
@@ -513,15 +516,76 @@ public class ScanJobRepository {
      * regardless of whether it's getting retried or is now terminal.
      */
     public List<ReapedJob> reapExpiredLeases() {
+        return reap("lease_expires_at < now()", LEASE_EXPIRED_DETAIL);
+    }
+
+    /** error_detail for a job reaped by {@link #reapOverdueJobs} - names the limit so the scan-detail page explains itself. */
+    public static String maxRunTimeExceededDetail(int maxRunMinutes) {
+        return "maximum run time exceeded: still claimed after " + maxRunMinutes
+                + " min, reaped regardless of heartbeats";
+    }
+
+    /**
+     * Resets or fails jobs that have been held by one worker, in one attempt, for longer than
+     * {@code maxRunMinutes} - no matter how recently that worker heartbeated.
+     *
+     * <p>{@link #reapExpiredLeases} alone cannot catch a job that is stuck rather than dead: a
+     * heartbeat extends {@code lease_expires_at} unconditionally (see {@link #heartbeat}), and
+     * the worker's heartbeat thread is independent of the thread running the job, so a job
+     * blocked forever on a hostile target kept a perfectly fresh lease forever. A security
+     * review found exactly that, live-lockable by any tracked domain. Workers now enforce their
+     * own per-job deadline (JobPollingLoop in the worker module) and stop heartbeating when it
+     * passes, which hands the job back to the ordinary lease reaper within one lease period -
+     * this method is the backstop that does not depend on the worker doing any of that
+     * correctly: an old worker image, a bug in the deadline path, a worker whose polling thread
+     * is itself wedged while its heartbeat thread carries on.
+     *
+     * <p>"When did this attempt start" is {@code claimed_at}: {@link #claim} sets it, nothing
+     * else writes it while the job is CLAIMED/RUNNING (a heartbeat only touches {@code status}
+     * and {@code lease_expires_at}), and every path that hands the job back for a retry nulls
+     * it, so the next claim starts a fresh clock. It is the same instant as the open
+     * scan_job_attempts row's {@code started_at}.
+     *
+     * <p>Accounting is identical to an expired lease - {@code attempt_count + 1}, PENDING while
+     * attempts remain, FAILED once they are used up - so a job that hangs every worker it
+     * touches runs {@code max_attempts} times (3) and then stops. The worker that still thinks
+     * it holds the job finds out on its next heartbeat or report, both of which are rejected
+     * once {@code claimed_by}/{@code status} no longer match.
+     *
+     * <p>{@code maxRunMinutes} must be longer than the largest per-job deadline any worker is
+     * configured with (plus that worker's grace period), or this would reap a legitimately long
+     * job out from under a healthy worker - see bloodhound.jobqueue.max-run-minutes in
+     * application.yml for how that relationship is kept from drifting.
+     */
+    public List<ReapedJob> reapOverdueJobs(int maxRunMinutes) {
+        return reap(
+                "claimed_at < now() - make_interval(mins => ?)", maxRunTimeExceededDetail(maxRunMinutes), maxRunMinutes);
+    }
+
+    /**
+     * @param overdueCondition a predicate over scan_jobs columns, unqualified. It appears twice
+     *     in the statement (once per reference below), so {@code conditionArgs} is bound twice.
+     */
+    private List<ReapedJob> reap(String overdueCondition, String errorDetail, Object... conditionArgs) {
         // claimed_by is captured via the `expired` CTE *before* the UPDATE runs, since
         // the retry branch nulls the column out - RETURNING alone would only ever see
         // the post-update (already-NULL) value for a retried job, losing which worker
         // actually held it. Same CTE-snapshot-before-UPDATE shape claim() already uses.
+        //
+        // The status + overdue condition is repeated on the UPDATE's own target row, not just
+        // inside the CTE. Without that, the only predicate on the row actually being written was
+        // `sj.id = expired.id`: under read committed, a result/fail/heartbeat that committed
+        // between the CTE's snapshot and this UPDATE reaching the row would be silently
+        // overwritten (a job that had just COMPLETEd reset to PENDING and run again), because
+        // the re-check Postgres performs on a concurrently-modified row only re-evaluates
+        // predicates on that row. With it repeated, such a row no longer qualifies and is left
+        // alone. This was a latent race in the lease reaper from before the max-run-time reaper
+        // existed; both now share this statement.
         String sql =
                 """
                 WITH expired AS (
                     SELECT id, claimed_by FROM scan_jobs
-                    WHERE status IN ('CLAIMED', 'RUNNING') AND lease_expires_at < now()
+                    WHERE status IN ('CLAIMED', 'RUNNING') AND %1$s
                 )
                 UPDATE scan_jobs sj
                 SET status = CASE WHEN attempt_count + 1 < max_attempts THEN 'PENDING' ELSE 'FAILED' END,
@@ -529,17 +593,31 @@ public class ScanJobRepository {
                     claimed_at = CASE WHEN attempt_count + 1 < max_attempts THEN NULL ELSE sj.claimed_at END,
                     lease_expires_at = CASE WHEN attempt_count + 1 < max_attempts THEN NULL ELSE sj.lease_expires_at END,
                     attempt_count = attempt_count + 1,
-                    error_detail = 'lease expired without heartbeat/result'
+                    error_detail = ?
                 FROM expired
                 WHERE sj.id = expired.id
+                  AND sj.status IN ('CLAIMED', 'RUNNING') AND %2$s
                 RETURNING sj.id, sj.scan_run_id, sj.status, expired.claimed_by AS original_claimed_by
-                """;
+                """
+                        .formatted(overdueCondition, qualify(overdueCondition));
+        Object[] args = java.util.stream.Stream.of(
+                        java.util.Arrays.stream(conditionArgs),
+                        java.util.stream.Stream.of((Object) errorDetail),
+                        java.util.Arrays.stream(conditionArgs))
+                .flatMap(stream -> stream)
+                .toArray();
         return jdbc.query(
                 sql,
                 (rs, rowNum) -> new ReapedJob(
                         UUID.fromString(rs.getString("id")),
                         UUID.fromString(rs.getString("scan_run_id")),
                         rs.getString("status"),
-                        rs.getString("original_claimed_by")));
+                        rs.getString("original_claimed_by")),
+                args);
+    }
+
+    /** The two reaper predicates each start with the one scan_jobs column they test; inside the UPDATE that column has to be the target row's ({@code sj.}), not ambiguous with the CTE's. */
+    private static String qualify(String overdueCondition) {
+        return "sj." + overdueCondition;
     }
 }

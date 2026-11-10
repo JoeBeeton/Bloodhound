@@ -16,9 +16,23 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 import org.junit.jupiter.api.Test;
 
+/**
+ * Redirect following and the SSRF check per hop, against a mocked HttpClient. The client is
+ * stubbed at {@code sendAsync} (not {@code send}): SafeHttpGet runs every exchange through
+ * sendAsync so it can enforce a total deadline - what that deadline does against a real slow
+ * server is SafeHttpGetDeadlineTest's subject, not this class's.
+ */
 class SafeHttpGetTest {
+
+    /** Far longer than any of these mocked exchanges takes - the deadline is not what's under test here. */
+    private static final Duration TOTAL = Duration.ofSeconds(30);
+
+    private static <T> CompletableFuture<HttpResponse<T>> done(HttpResponse<T> response) {
+        return CompletableFuture.completedFuture(response);
+    }
 
     @SuppressWarnings("unchecked")
     private HttpResponse<String> response(int status, Map<String, List<String>> headers) {
@@ -32,10 +46,10 @@ class SafeHttpGetTest {
     void nonRedirectResponse_returnedDirectly_noSecondRequest() throws Exception {
         HttpClient client = mock(HttpClient.class);
         HttpResponse<String> ok = response(200, Map.of());
-        doReturn(ok).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(ok)).when(client).sendAsync(any(HttpRequest.class), any());
 
         HttpResponse<String> result = SafeHttpGet.get(
-                client, "https://8.8.8.8/page", Duration.ofSeconds(5), "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
+                client, "https://8.8.8.8/page", Duration.ofSeconds(5), TOTAL, "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
 
         assertEquals(200, result.statusCode());
     }
@@ -45,10 +59,10 @@ class SafeHttpGetTest {
         HttpClient client = mock(HttpClient.class);
         HttpResponse<String> redirect = response(302, Map.of("location", List.of("https://1.1.1.1/final")));
         HttpResponse<String> finalResponse = response(200, Map.of());
-        doReturn(redirect, finalResponse).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(redirect), done(finalResponse)).when(client).sendAsync(any(HttpRequest.class), any());
 
         HttpResponse<String> result = SafeHttpGet.get(
-                client, "https://8.8.8.8/start", Duration.ofSeconds(5), "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
+                client, "https://8.8.8.8/start", Duration.ofSeconds(5), TOTAL, "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
 
         assertEquals(200, result.statusCode());
     }
@@ -57,7 +71,7 @@ class SafeHttpGetTest {
     void redirectToUnsafeHost_refusesToFollow() throws Exception {
         HttpClient client = mock(HttpClient.class);
         HttpResponse<String> redirect = response(302, Map.of("location", List.of("http://127.0.0.1/internal")));
-        doReturn(redirect).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(redirect)).when(client).sendAsync(any(HttpRequest.class), any());
 
         IOException e = assertThrows(
                 IOException.class,
@@ -65,6 +79,7 @@ class SafeHttpGetTest {
                         client,
                         "https://8.8.8.8/start",
                         Duration.ofSeconds(5),
+                        TOTAL,
                         "test-agent",
                         HttpResponse.BodyHandlers.ofString(),
                         5));
@@ -81,6 +96,7 @@ class SafeHttpGetTest {
                         client,
                         "http://169.254.169.254/latest/meta-data/",
                         Duration.ofSeconds(5),
+                        TOTAL,
                         "test-agent",
                         HttpResponse.BodyHandlers.ofString(),
                         5));
@@ -90,10 +106,10 @@ class SafeHttpGetTest {
     void redirectWithNoLocationHeader_returnsTheRedirectResponseAsIs() throws Exception {
         HttpClient client = mock(HttpClient.class);
         HttpResponse<String> redirectNoLocation = response(302, Map.of());
-        doReturn(redirectNoLocation).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(redirectNoLocation)).when(client).sendAsync(any(HttpRequest.class), any());
 
         HttpResponse<String> result = SafeHttpGet.get(
-                client, "https://8.8.8.8/start", Duration.ofSeconds(5), "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
+                client, "https://8.8.8.8/start", Duration.ofSeconds(5), TOTAL, "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
 
         assertEquals(302, result.statusCode());
     }
@@ -102,7 +118,7 @@ class SafeHttpGetTest {
     void exceedsMaxRedirects_throws() throws Exception {
         HttpClient client = mock(HttpClient.class);
         HttpResponse<String> alwaysRedirects = response(302, Map.of("location", List.of("https://8.8.8.8/loop")));
-        doReturn(alwaysRedirects).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(alwaysRedirects)).when(client).sendAsync(any(HttpRequest.class), any());
 
         assertThrows(
                 IOException.class,
@@ -110,6 +126,7 @@ class SafeHttpGetTest {
                         client,
                         "https://8.8.8.8/start",
                         Duration.ofSeconds(5),
+                        TOTAL,
                         "test-agent",
                         HttpResponse.BodyHandlers.ofString(),
                         2));
@@ -121,10 +138,10 @@ class SafeHttpGetTest {
         HttpResponse<String> redirect =
                 response(301, Map.of("location", List.of("https://1.1.1.1/final"), "x-redirect-by", List.of("WordPress")));
         HttpResponse<String> finalResponse = response(200, Map.of("x-final-only", List.of("yes")));
-        doReturn(redirect, finalResponse).when(client).send(any(HttpRequest.class), any());
+        doReturn(done(redirect), done(finalResponse)).when(client).sendAsync(any(HttpRequest.class), any());
 
         SafeHttpGet.RedirectChainResult<String> result = SafeHttpGet.getWithRedirectChainHeaders(
-                client, "https://8.8.8.8/start", Duration.ofSeconds(5), "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
+                client, "https://8.8.8.8/start", Duration.ofSeconds(5), TOTAL, "test-agent", HttpResponse.BodyHandlers.ofString(), 5);
 
         assertEquals(200, result.response().statusCode());
         assertEquals("WordPress", result.allHopHeaders().get("x-redirect-by"));

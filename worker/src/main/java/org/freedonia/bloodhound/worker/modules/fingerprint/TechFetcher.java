@@ -29,6 +29,14 @@ public class TechFetcher {
     private static final int BODY_CHAR_CAP = 300_000;
     private static final int MAX_REDIRECTS = 5;
 
+    /**
+     * One fetch end to end: every redirect hop plus the capped body - see SafeHttpGet#send (the
+     * 8-second request timeout below stops at headers). Equal to FingerprintModule's per-host
+     * timeout on purpose: the fetch now ends itself when the host's budget does, instead of
+     * being cancelled from outside while still reading.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(20);
+
     private final HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -86,6 +94,7 @@ public class TechFetcher {
                 client,
                 url,
                 Duration.ofSeconds(8),
+                TOTAL_DEADLINE,
                 ScanUserAgent.VALUE,
                 HttpResponse.BodyHandlers.ofInputStream(),
                 MAX_REDIRECTS);

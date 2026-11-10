@@ -104,7 +104,7 @@ public final class TechDecisionLogic {
         addWithVersion(found, bodyLower.contains("jquery"), "jQuery", Technology.JS_LIBRARY,
                 firstNonNull(
                         extractVersion(bodyRaw, "(?:^|/)jquery[-/]([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)"),
-                        extractVersion(bodyRaw, "(?:^|/)jquery(?:\\.min)?\\.js\\?\\S*?ver=([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)")));
+                        extractVersion(bodyRaw, "(?:^|/)jquery(?:\\.min)?\\.js" + QUERY_UP_TO_VER + "([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)")));
         addIf(found, bodyLower.contains("data-reactroot") || bodyLower.contains("react-dom"), "React", Technology.JS_LIBRARY);
         addIf(found, bodyLower.contains("__next_data__"), "Next.js", Technology.FRAMEWORK);
         addIf(found, bodyLower.contains("data-v-") || bodyLower.contains("__vue__") || bodyLower.contains("vue.js"),
@@ -121,7 +121,7 @@ public final class TechDecisionLogic {
                 "Bootstrap", Technology.JS_LIBRARY,
                 firstNonNull(
                         extractVersion(bodyRaw, "(?:^|/)bootstrap(?:@|/)([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)"),
-                        extractVersion(bodyRaw, "(?:^|/)bootstrap(?:\\.bundle)?(?:\\.min)?\\.(?:css|js)\\?\\S*?ver=([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)")));
+                        extractVersion(bodyRaw, "(?:^|/)bootstrap(?:\\.bundle)?(?:\\.min)?\\.(?:css|js)" + QUERY_UP_TO_VER + "([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)")));
         addIf(found, bodyLower.contains("font-awesome") || bodyLower.contains("fontawesome"), "Font Awesome", Technology.JS_LIBRARY);
 
         // Analytics / third-party embeds.
@@ -191,10 +191,42 @@ public final class TechDecisionLogic {
      * here - ProductSlugMapper stays a small, curated, verified list, and
      * there are tens of thousands of plugin slugs, not a handful.
      */
+    /**
+     * Upper bound, in characters, on each of the two variable-length stretches of an asset URL
+     * these version patterns skip over: the path between the directory/filename and the
+     * {@code ?}, and the query string between the {@code ?} and {@code ver=}.
+     *
+     * <p>Both used to be unbounded ({@code [^"'\s]*\?\S*?ver=}), which a security review
+     * measured going quadratic - and, with the two unbounded stretches adjacent, worse - on a
+     * crafted page: {@code wp-content/plugins/x/} repeated, then thousands of {@code ?}. Every
+     * repeat started an attempt that ran to the end of the document, backed up to each
+     * {@code ?} in turn and scanned forward again from each. On the 300 KB homepage cap that is
+     * tens of seconds of CPU in a call that cannot be interrupted (regex matching ignores
+     * thread interruption, so neither HostFanOut's per-host cancel nor the per-job deadline
+     * could stop it) - on content the scanned host fully controls.
+     *
+     * <p>Two changes, both invisible on real asset URLs. The quantifiers are bounded: a real
+     * path below a plugin/theme directory is tens of characters and {@code ver=} is almost
+     * always the first query parameter, so 300 is generous for each. And the path stretch no
+     * longer admits {@code ?}: the first {@code ?} in a URL is where its query begins, so the
+     * query stretch (which may contain more of them) picks up from there. That removes the
+     * ambiguity about which {@code ?} separates the two stretches, which is what turned a
+     * bounded scan into a bounded-times-bounded one. The only inputs matched differently are
+     * URLs with a second {@code ?} and a {@code ver=} on both sides of it, where the version
+     * reported is now the first rather than the last.
+     */
+    private static final int MAX_URL_PART = 300;
+
+    /** A query string up to the {@code ver=} parameter, bounded - see {@link #MAX_URL_PART}. Shared by every "?ver=X.Y.Z" pattern in this class. */
+    private static final String QUERY_UP_TO_VER = "\\?\\S{0," + MAX_URL_PART + "}?ver=";
+
+    private static final String ASSET_PATH_THEN_VERSION =
+            "/[^\"'\\s?]{0," + MAX_URL_PART + "}" + QUERY_UP_TO_VER + "([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)";
+
     private static final Pattern WP_PLUGIN_ASSET =
-            Pattern.compile("wp-content/plugins/([a-zA-Z0-9_-]+)/[^\"'\\s]*\\?\\S*?ver=([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)");
+            Pattern.compile("wp-content/plugins/([a-zA-Z0-9_-]+)" + ASSET_PATH_THEN_VERSION);
     private static final Pattern WP_THEME_ASSET =
-            Pattern.compile("wp-content/themes/([a-zA-Z0-9_-]+)/[^\"'\\s]*\\?\\S*?ver=([\\d]+\\.[\\d]+(?:\\.[\\d]+)?)");
+            Pattern.compile("wp-content/themes/([a-zA-Z0-9_-]+)" + ASSET_PATH_THEN_VERSION);
 
     private static void addWordPressPluginsAndThemes(Map<String, Technology> found, String body) {
         if (body == null || body.isBlank()) {

@@ -81,6 +81,8 @@ public final class HostFanOut {
                     List<RawFinding> findings = futures.get(i).get(perHostTimeoutSeconds, TimeUnit.SECONDS);
                     allFindings.addAll(findings);
                     covered.add(hostname);
+                } catch (InterruptedException e) {
+                    throw interrupted(rootHostname, e);
                 } catch (Exception e) {
                     log.debug("scan of {} skipped: {}", hostname, e.getMessage());
                     // On a per-host timeout the task would otherwise keep
@@ -150,6 +152,8 @@ public final class HostFanOut {
                     T result = futures.get(i).get(perHostTimeoutSeconds, TimeUnit.SECONDS);
                     results.add(result);
                     covered.add(hostname);
+                } catch (InterruptedException e) {
+                    throw interrupted(rootHostname, e);
                 } catch (Exception e) {
                     log.debug("fingerprinting of {} skipped: {}", hostname, e.getMessage());
                     futures.get(i).cancel(true);
@@ -165,6 +169,21 @@ public final class HostFanOut {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    /**
+     * An interrupt of the thread WAITING on the fan-out (not of one host's task) means the whole
+     * job is being cancelled - the worker's per-job deadline, see JobPollingLoop. It used to be
+     * caught by the same {@code catch (Exception)} that handles one host's failure or timeout,
+     * which logged "scan of host skipped", cleared the interrupt, and moved on to wait for the
+     * next host: an abandoned job carried on through every remaining host as if nothing had
+     * happened, and the worker then had to exit the process to get rid of it. Now the interrupt
+     * flag is restored and the fan-out ends; the caller's {@code finally} shuts the pool down,
+     * which interrupts every host task still running.
+     */
+    private static ScanModuleException interrupted(String rootHostname, InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return new ScanModuleException("scan of " + rootHostname + " was interrupted before all hosts were processed", e);
     }
 
     /**

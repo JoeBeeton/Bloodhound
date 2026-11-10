@@ -1,5 +1,7 @@
 package org.freedonia.bloodhound.worker.modules.appstore;
 
+import org.freedonia.bloodhound.common.net.SafeHttpGet;
+import java.io.InputStream;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
@@ -40,6 +42,18 @@ public class GooglePlayClient {
 
     private static final Logger log = LoggerFactory.getLogger(GooglePlayClient.class);
     private static final Duration TIMEOUT = Duration.ofSeconds(15);
+
+    /** Connect + headers + body - {@link #TIMEOUT} only bounds the wait for headers, see SafeHttpGet#send. */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(45);
+
+    /**
+     * This used {@code BodyHandlers.ofString()}, which buffers the whole response with no size
+     * limit - the same unbounded-memory read already replaced everywhere else in the worker
+     * (see SafeHttpGet#readCappedUtf8), missed here. A fixed third-party endpoint rather than
+     * the scanned target, so low risk, but capped like the rest; the cap is several times the
+     * largest real response so nothing legitimate is truncated.
+     */
+    private static final int MAX_RESPONSE_BYTES = 10_000_000;
     private static final String DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
     /** How far past each result's own href to search for its title/developer spans - generous enough to span one card's icon/screenshot markup (confirmed live: real cards need a few hundred characters) without bleeding into the next card. */
@@ -61,11 +75,13 @@ public class GooglePlayClient {
                 .header("User-Agent", DESKTOP_USER_AGENT)
                 .GET()
                 .build();
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<InputStream> response =
+                SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         if (response.statusCode() != 200) {
+            response.body().close();
             throw new RuntimeException("Play Store search returned HTTP " + response.statusCode());
         }
-        return response.body();
+        return SafeHttpGet.readCappedUtf8(response.body(), MAX_RESPONSE_BYTES);
     }
 
     /** Pure - no network calls. Any parse failure (page structure changed, blocked, CAPTCHA'd) yields an empty list rather than throwing - "found nothing" and "couldn't check" are both handled the same tolerant way every other best-effort source in this codebase already uses. */
