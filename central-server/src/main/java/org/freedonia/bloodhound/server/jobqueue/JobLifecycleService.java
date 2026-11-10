@@ -164,12 +164,16 @@ public class JobLifecycleService {
         // NUCLEI_SCAN job for host A must only reconcile against host A's open findings, or it
         // resolves every sibling host's findings on the way through - the Tier 2 flapping bug
         // described in V53__findings_scan_scope.sql.
+        //
+        // Tier 1 fan-out jobs only scan a batch of the target's subdomains, so they only resolve
+        // findings on the hosts they actually covered - see CoveredHosts.
         resultIngestionService.ingest(
                 job.scanRunId(),
                 job.targetId(),
                 job.moduleType(),
                 JobPayloadHost.extract(job.payloadJson()),
-                effectiveFindings);
+                effectiveFindings,
+                org.freedonia.bloodhound.server.findings.CoveredHosts.from(job.moduleType(), rawMetadata));
         if (!scanJobRepository.complete(jobId, workerId, resultMetadataJson)) {
             throw notFoundOrNotOwned();
         }

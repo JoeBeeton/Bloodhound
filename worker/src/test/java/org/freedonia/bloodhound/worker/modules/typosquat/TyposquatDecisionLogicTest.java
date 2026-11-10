@@ -354,7 +354,7 @@ class TyposquatDecisionLogicTest {
      * match: there's no signal either way to justify CRITICAL.
      */
     @Test
-    void liveScreenshotCaptured_noSimilarityComparisonAvailable_isHighNotCritical() {
+    void liveScreenshotCaptured_noSimilarityComparisonAvailable_isLow() {
         List<RawFinding> findings = TyposquatDecisionLogic.decide(List.of(new TyposquatChecker.CheckedCandidate(
                 "exampl.com", "OMISSION", List.of("203.0.113.5"), null, false, new byte[] {1, 2, 3}, null, false)));
 
@@ -364,11 +364,12 @@ class TyposquatDecisionLogicTest {
                 .filter(f -> f.ruleId().equals("BRAND_TYPOSQUAT_HOSTING_LIVE_SITE"))
                 .findFirst()
                 .orElseThrow();
-        assertThat(escalation.severity()).isEqualTo(Severity.HIGH);
+        assertThat(escalation.severity()).isEqualTo(Severity.LOW);
+        assertThat(escalation.description()).contains("No visual comparison");
     }
 
     @Test
-    void liveScreenshotCaptured_lowVisualSimilarity_isHighNotCritical() {
+    void liveScreenshotCaptured_lowVisualSimilarity_isLow_andRecordsTheScore() {
         List<RawFinding> findings = TyposquatDecisionLogic.decide(List.of(new TyposquatChecker.CheckedCandidate(
                 "exampl.com", "OMISSION", List.of("203.0.113.5"), null, false, new byte[] {1, 2, 3}, 15, false)));
 
@@ -376,7 +377,9 @@ class TyposquatDecisionLogicTest {
                 .filter(f -> f.ruleId().equals("BRAND_TYPOSQUAT_HOSTING_LIVE_SITE"))
                 .findFirst()
                 .orElseThrow();
-        assertThat(escalation.severity()).isEqualTo(Severity.HIGH);
+        assertThat(escalation.severity()).isEqualTo(Severity.LOW);
+        assertThat(escalation.evidence()).containsEntry("visualSimilarityPercent", 15);
+        assertThat(escalation.description()).contains("only 15% visually similar");
     }
 
     @Test

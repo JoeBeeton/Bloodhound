@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.bucketbrute.BucketBruteForceIngestionService;
 import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
@@ -112,7 +113,7 @@ class JobLifecycleServiceTest {
 
         verify(subdomainIngestionService).ingestAndSynthesizeFindings(eq(targetId), any(), any());
         verify(whoisIngestionService, never()).ingestAndSynthesizeFindings(any(), any(), any(), any());
-        verify(resultIngestionService).ingest(scanRunId, targetId, "SUBDOMAIN_ENUM", null, synthesized);
+        verify(resultIngestionService).ingest(scanRunId, targetId, "SUBDOMAIN_ENUM", null, synthesized, null);
     }
 
     @Test
@@ -138,7 +139,7 @@ class JobLifecycleServiceTest {
         service.result(jobId, workerId, null, List.of(), rawMetadata, List.of());
 
         verify(ctCheckResultService).handle(targetId, rawMetadata);
-        verify(resultIngestionService).ingest(scanRunId, targetId, "CT_CHECK", null, List.of());
+        verify(resultIngestionService).ingest(scanRunId, targetId, "CT_CHECK", null, List.of(), null);
     }
 
     @Test
@@ -162,7 +163,7 @@ class JobLifecycleServiceTest {
         service.result(jobId, workerId, null, List.of(payload), rawMetadata, List.of());
 
         verify(typosquatIngestionService).ingest(targetId, rawMetadata);
-        verify(resultIngestionService).ingest(scanRunId, targetId, "TYPOSQUAT_MONITOR", null, List.of(payload));
+        verify(resultIngestionService).ingest(scanRunId, targetId, "TYPOSQUAT_MONITOR", null, List.of(payload), null);
     }
 
     @Test
@@ -173,7 +174,24 @@ class JobLifecycleServiceTest {
 
         service.result(jobId, workerId, null, List.of(payload), Map.of(), List.of());
 
-        verify(resultIngestionService).ingest(scanRunId, targetId, "HTTP_HEADERS", null, List.of(payload));
+        verify(resultIngestionService).ingest(scanRunId, targetId, "HTTP_HEADERS", null, List.of(payload), null);
+    }
+
+    @Test
+    void result_hostKeyedFanOutModule_passesTheHostsItActuallyCovered() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("TLS_ANALYSIS")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+
+        service.result(
+                jobId,
+                workerId,
+                null,
+                List.of(),
+                Map.of("hostsCovered", List.of("Example.com", "api.example.com."), "hostsAttempted", 3),
+                List.of());
+
+        verify(resultIngestionService)
+                .ingest(scanRunId, targetId, "TLS_ANALYSIS", null, List.of(), Set.of("example.com", "api.example.com"));
     }
 
     private FindingPayload findingPayload() {

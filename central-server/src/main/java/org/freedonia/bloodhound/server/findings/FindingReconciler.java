@@ -24,6 +24,17 @@ public final class FindingReconciler {
     private FindingReconciler() {}
 
     public static ReconciliationPlan reconcile(List<OpenFindingKey> currentlyOpen, List<FindingPayload> reported) {
+        return reconcile(currentlyOpen, reported, null);
+    }
+
+    /**
+     * @param coveredHosts the hosts this job actually scanned (see {@link CoveredHosts}), or null
+     *     when the job speaks for the whole target. Only open findings on covered hosts can be
+     *     resolved; the rest are left as they are. Matching reported findings against open ones
+     *     still uses every open finding, so a reproduced finding is never inserted twice.
+     */
+    public static ReconciliationPlan reconcile(
+            List<OpenFindingKey> currentlyOpen, List<FindingPayload> reported, Set<String> coveredHosts) {
         Map<String, OpenFindingKey> openByKey =
                 currentlyOpen.stream().collect(Collectors.toMap(OpenFindingKey::dedupKey, Function.identity()));
 
@@ -53,6 +64,7 @@ public final class FindingReconciler {
 
         List<java.util.UUID> toResolve = currentlyOpen.stream()
                 .filter(k -> !reproducedKeys.contains(k.dedupKey()))
+                .filter(k -> CoveredHosts.inScope(k.affectedAsset(), coveredHosts))
                 .map(OpenFindingKey::id)
                 .toList();
 
