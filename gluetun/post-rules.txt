@@ -17,12 +17,22 @@
 #     namespace) rather than running without these rules. An "ip6tables" line on a host without
 #     ip6tables support also fails this way ("ip6tables is required").
 #
-# ORDERING: gluetun's own OUTPUT chain is policy DROP followed by ACCEPTs (loopback, established,
-# one "from me to <subnet>" rule per attached Docker network, the WireGuard endpoint, tun0). An
-# appended rule would come after those ACCEPTs and never be reached, so every rule here is
-# INSERTED at an explicit position: "-I OUTPUT 1", "-I OUTPUT 2", ... Lines are applied in file
-# order, so the top of the chain ends up in exactly the order written below. (Plain "-I OUTPUT"
-# without a number would put each line ABOVE the previous one, reversing the order.)
+# ORDERING AND WHY A SEPARATE CHAIN: gluetun's own OUTPUT chain is policy DROP followed by
+# ACCEPTs (loopback, established, one "from me to <subnet>" rule per attached Docker network, the
+# WireGuard endpoint, tun0), so these rules must be evaluated first. They live in their own chain,
+# BH_SCAN_GUARD, and OUTPUT gets exactly one extra rule: a jump to it, inserted at position 1.
+# Rules are appended to BH_SCAN_GUARD in file order, which is the order they are evaluated in; a
+# packet no rule matches returns to OUTPUT and meets gluetun's rules as before. The jump is
+# installed last, so the guard chain is complete before any traffic sees it.
+#
+# They must NOT be put directly in OUTPUT. Whenever gluetun deletes one of its own rules (the
+# temporary rules of its MTU discovery at every VPN start, the WireGuard endpoint rule when the
+# server changes) it lists the whole chain and parses every line, and its parser (list.go
+# parseChainRuleOptionalFields) rejects match types it does not know - "owner" and "multiport"
+# among them. Found live on first deploy 2026-11-10: with these rules directly in OUTPUT every
+# such deletion failed ("chain rule is malformed: unexpected optional field: owner") and gluetun
+# left its temporary rules behind. A bare jump has no optional fields, and gluetun never lists a
+# chain it did not create.
 #
 # UIDS: worker JVM and its child tools run as 10001 (worker/Dockerfile), ZAP as 1000
 # (zaproxy/zap-stable's "zap" user), browserless/Chromium as 999 ("blessuser"). The owner match
@@ -37,34 +47,40 @@
 # 3000 browserless, 8000 gluetun control server, 8080 ZAP API, 8081-8083 worker actuators,
 # 9999 gluetun health server, 8888/8388 gluetun's HTTP/Shadowsocks proxies (off today).
 # Chromium may reach none of them except its own 3000.
-iptables -I OUTPUT 1 -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+iptables -N BH_SCAN_GUARD
+iptables -A BH_SCAN_GUARD -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
 # ZAP may reach none of them except its own 8080.
-iptables -I OUTPUT 2 -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+iptables -A BH_SCAN_GUARD -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
 
 # --- worker_net: only the worker uid, only the job gateway's one port -------------------------
-iptables -I OUTPUT 3 -d 172.23.0.2/32 -p tcp --dport 8080 -m owner --uid-owner 10001 -j ACCEPT
+iptables -A BH_SCAN_GUARD -d 172.23.0.2/32 -p tcp --dport 8080 -m owner --uid-owner 10001 -j ACCEPT
 # Packets of a connection the rule above already admitted that carry no socket owner (the
 # kernel's own final ACK in TIME_WAIT, a RST) must not hit the REJECT below.
-iptables -I OUTPUT 4 -d 172.23.0.0/29 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+iptables -A BH_SCAN_GUARD -d 172.23.0.0/29 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
 # Everything else on worker_net: the gateway's other ports, the gateway from any other uid
 # (Chromium, ZAP, root), and the host itself at 172.23.0.1 (sshd and anything else it listens
 # on). The WireGuard endpoint is routed VIA 172.23.0.1 but never addressed TO it, so the tunnel
 # is unaffected.
-iptables -I OUTPUT 5 -d 172.23.0.0/29 -j REJECT
+iptables -A BH_SCAN_GUARD -d 172.23.0.0/29 -j REJECT
 
 # --- tun0: private ranges must not be reached through the tunnel either -----------------------
 # gluetun accepts everything out of tun0, and the VPN provider's own internal network
 # (Mullvad uses 10.64.0.0/10 for its resolvers and gateways) is reachable that way. Nothing a
 # scan legitimately targets lives in these ranges - SafeAddressValidator refuses all of them.
-iptables -I OUTPUT 6 -o tun0 -d 10.0.0.0/8 -j REJECT
-iptables -I OUTPUT 7 -o tun0 -d 172.16.0.0/12 -j REJECT
-iptables -I OUTPUT 8 -o tun0 -d 192.168.0.0/16 -j REJECT
-iptables -I OUTPUT 9 -o tun0 -d 100.64.0.0/10 -j REJECT
-iptables -I OUTPUT 10 -o tun0 -d 169.254.0.0/16 -j REJECT
+iptables -A BH_SCAN_GUARD -o tun0 -d 10.0.0.0/8 -j REJECT
+iptables -A BH_SCAN_GUARD -o tun0 -d 172.16.0.0/12 -j REJECT
+iptables -A BH_SCAN_GUARD -o tun0 -d 192.168.0.0/16 -j REJECT
+iptables -A BH_SCAN_GUARD -o tun0 -d 100.64.0.0/10 -j REJECT
+iptables -A BH_SCAN_GUARD -o tun0 -d 169.254.0.0/16 -j REJECT
 
 # --- IPv6: ::1 is a second loopback the IPv4 rules above don't cover ---------------------------
 # Spring Boot, gluetun's servers and browserless all accept connections on [::1] as well.
-ip6tables -I OUTPUT 1 -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
-ip6tables -I OUTPUT 2 -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
-ip6tables -I OUTPUT 3 -o tun0 -d fc00::/7 -j REJECT
-ip6tables -I OUTPUT 4 -o tun0 -d fe80::/10 -j REJECT
+ip6tables -N BH_SCAN_GUARD
+ip6tables -A BH_SCAN_GUARD -o lo -p tcp -m owner --uid-owner 999 -m multiport --dports 8000,8080,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+ip6tables -A BH_SCAN_GUARD -o lo -p tcp -m owner --uid-owner 1000 -m multiport --dports 3000,8000,8081:8083,8388,8888,9999 -j REJECT --reject-with tcp-reset
+ip6tables -A BH_SCAN_GUARD -o tun0 -d fc00::/7 -j REJECT
+ip6tables -A BH_SCAN_GUARD -o tun0 -d fe80::/10 -j REJECT
+
+# --- Activate: the single rule added to gluetun's own chains ----------------------------------
+iptables -I OUTPUT 1 -j BH_SCAN_GUARD
+ip6tables -I OUTPUT 1 -j BH_SCAN_GUARD
