@@ -128,4 +128,41 @@ class FindingReconcilerTest {
         assertThat(plan.toInsert()).extracting(FindingPayload::affectedAsset).containsExactly("csrf_token");
         assertThat(plan.toResolve()).isEmpty();
     }
+
+    @Test
+    void coveredHosts_onlyFindingsOnScannedHostsResolve_othersInTheBatchRotationAreLeftOpen() {
+        // Prod shape: a Tier 1 header job covered a 40-host batch; verify.example.com wasn't in it.
+        UUID onCovered = UUID.randomUUID();
+        UUID onUncovered = UUID.randomUUID();
+        UUID cookieOnUncovered = UUID.randomUUID();
+        List<OpenFindingKey> open = List.of(
+                new OpenFindingKey(onCovered, "HEADER_COOP_MISSING", "api.example.com"),
+                new OpenFindingKey(onUncovered, "HEADER_COOP_MISSING", "verify.example.com"),
+                new OpenFindingKey(cookieOnUncovered, "COOKIE_MISSING_SECURE_FLAG", "verify.example.com: sid"));
+
+        ReconciliationPlan plan = FindingReconciler.reconcile(
+                open, List.of(), java.util.Set.of("example.com", "api.example.com"));
+
+        assertThat(plan.toResolve()).containsExactly(onCovered);
+    }
+
+    @Test
+    void coveredHosts_findingReproducedOnAnUncoveredHost_isTouchedNotInsertedTwice() {
+        UUID existing = UUID.randomUUID();
+        List<OpenFindingKey> open = List.of(new OpenFindingKey(existing, "TLS_NO_HSTS", "verify.example.com"));
+
+        ReconciliationPlan plan = FindingReconciler.reconcile(
+                open, List.of(payload("TLS_NO_HSTS", "verify.example.com")), java.util.Set.of("example.com"));
+
+        assertThat(plan.toInsert()).isEmpty();
+        assertThat(plan.toTouch()).containsExactly(existing);
+    }
+
+    @Test
+    void nullCoveredHosts_wholeTargetReconciliation_unchanged() {
+        UUID a = UUID.randomUUID();
+        List<OpenFindingKey> open = List.of(new OpenFindingKey(a, "HEADER_COOP_MISSING", "verify.example.com"));
+
+        assertThat(FindingReconciler.reconcile(open, List.of(), null).toResolve()).containsExactly(a);
+    }
 }

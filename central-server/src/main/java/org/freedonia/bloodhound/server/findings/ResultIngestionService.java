@@ -39,6 +39,17 @@ public class ResultIngestionService {
      */
     public void ingest(
             UUID scanRunId, UUID targetId, String moduleType, String scanScope, List<FindingPayload> reported) {
+        ingest(scanRunId, targetId, moduleType, scanScope, reported, null);
+    }
+
+    /** @param coveredHosts hosts a Tier 1 fan-out job actually scanned, or null - see {@link CoveredHosts}. */
+    public void ingest(
+            UUID scanRunId,
+            UUID targetId,
+            String moduleType,
+            String scanScope,
+            List<FindingPayload> reported,
+            Set<String> coveredHosts) {
         // A product/AppSec review found rules_catalog.enabled was completely inert - not
         // checked anywhere. Filtering here (before reconciliation, not after) means a disabled
         // rule's findings are never persisted at all, AND any of its findings already open from
@@ -62,7 +73,7 @@ public class ResultIngestionService {
                 disabledRuleIds.isEmpty() ? reported : reported.stream().filter(f -> !disabledRuleIds.contains(f.ruleId())).toList();
 
         List<OpenFindingKey> currentlyOpen = findingRepository.findOpenKeys(targetId, moduleType, scanScope);
-        ReconciliationPlan plan = FindingReconciler.reconcile(currentlyOpen, allowed);
+        ReconciliationPlan plan = FindingReconciler.reconcile(currentlyOpen, allowed, coveredHosts);
 
         plan.toInsert().forEach(payload -> insertTolerant(scanRunId, targetId, moduleType, scanScope, payload));
         if (!plan.toTouch().isEmpty()) {
