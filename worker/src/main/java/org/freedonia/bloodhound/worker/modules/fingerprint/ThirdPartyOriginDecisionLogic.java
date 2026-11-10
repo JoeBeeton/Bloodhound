@@ -1,5 +1,6 @@
 package org.freedonia.bloodhound.worker.modules.fingerprint;
 
+import org.freedonia.bloodhound.worker.modules.common.LinearTagScan;
 import java.net.URI;
 import java.util.Collection;
 import java.util.HashSet;
@@ -7,7 +8,6 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -24,6 +24,9 @@ public final class ThirdPartyOriginDecisionLogic {
 
     private static final Pattern SRC_PATTERN =
             Pattern.compile("(?i)<(?:script|iframe)\\b[^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']");
+
+    /** The prefix of {@link #SRC_PATTERN} that marks where a candidate tag starts - see {@link LinearTagScan}, which is how the pattern is applied (a plain find() loop over it is quadratic on a crafted page, and this runs on up to 300 KB of whatever the scanned host serves). */
+    private static final Pattern TAG_OPEN = Pattern.compile("(?i)<(?:script|iframe)\\b");
 
     private ThirdPartyOriginDecisionLogic() {}
 
@@ -58,27 +61,27 @@ public final class ThirdPartyOriginDecisionLogic {
         }
 
         Set<String> origins = new LinkedHashSet<>();
-        Matcher matcher = SRC_PATTERN.matcher(html);
-        while (matcher.find()) {
+        LinearTagScan.forEachMatch(TAG_OPEN, SRC_PATTERN, html, matcher -> {
             try {
                 URI resolved = base.resolve(matcher.group(1));
                 String scheme = resolved.getScheme();
                 String host = resolved.getHost();
                 if (scheme == null || host == null) {
-                    continue;
+                    return true;
                 }
                 if (!scheme.equalsIgnoreCase("http") && !scheme.equalsIgnoreCase("https")) {
-                    continue;
+                    return true;
                 }
                 String lowerHost = host.toLowerCase(Locale.ROOT);
                 if (isOwnHost(lowerHost, targetRootHostname, ownHostnames)) {
-                    continue;
+                    return true;
                 }
                 origins.add(scheme.toLowerCase(Locale.ROOT) + "://" + lowerHost);
             } catch (Exception e) {
                 // Malformed src attribute - skip it, not worth failing the whole page over.
             }
-        }
+            return true;
+        });
         return origins.stream().sorted().toList();
     }
 

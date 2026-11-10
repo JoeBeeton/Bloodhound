@@ -335,6 +335,16 @@ public class ZapScanRunner {
     private static final Duration DEFAULT_CALL_TIMEOUT = Duration.ofSeconds(30);
     private static final Duration ALERTS_FETCH_TIMEOUT = Duration.ofSeconds(120);
 
+    /**
+     * Added to a call's headers timeout to give its total deadline (connect + headers + body,
+     * see SafeHttpGet#send). Sized for the worst case, the alerts fetch: up to
+     * {@link #MAX_RESPONSE_BYTES} of JSON over the Docker network, which ZAP streams as it
+     * serialises. Worst-case job length is therefore TOTAL_BUDGET + the alerts fetch's
+     * 120s + this 60s, about 15 minutes - the figure ZAP_ACTIVE_SCAN's 25-minute job deadline in
+     * worker/application.yml has to stay above.
+     */
+    private static final Duration BODY_ALLOWANCE = Duration.ofSeconds(60);
+
     private String callRaw(String path, Map<String, String> params, Duration timeout) throws ScanModuleException {
         StringBuilder query = new StringBuilder("apikey=").append(encode(apiKey));
         for (Map.Entry<String, String> entry : params.entrySet()) {
@@ -346,7 +356,12 @@ public class ZapScanRunner {
                 .GET()
                 .build();
         try {
-            HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            // `timeout` bounds the wait for response headers only; the body gets the same again
+            // on top (see BODY_ALLOWANCE). The sidecar is a trusted peer, but a wedged ZAP that
+            // stops mid-response is a realistic failure, and before this the read of its body
+            // had no time limit at all - the one place a ZAP job could outlive TOTAL_BUDGET.
+            HttpResponse<InputStream> response = SafeHttpGet.send(
+                    client, request, HttpResponse.BodyHandlers.ofInputStream(), timeout.plus(BODY_ALLOWANCE));
             if (response.statusCode() != 200) {
                 response.body().close();
                 throw new ScanModuleException("ZAP API call to " + path + " returned HTTP " + response.statusCode());

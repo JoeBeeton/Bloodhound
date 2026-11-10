@@ -209,4 +209,81 @@ class HostFanOutTest {
                 .hasMessageContaining("root.example.com")
                 .hasMessageContaining("2");
     }
+
+    @Test
+    void interruptingTheWaitingThread_endsTheFanOut_insteadOfBeingSwallowedAsOneHostsFailure() throws Exception {
+        // The worker's per-job deadline cancels a job by interrupting the thread that is running
+        // module.execute() - for every fan-out module, this thread. The interrupt used to land in
+        // the same catch that handles one host's failure: it was logged as "scan of host
+        // skipped", cleared, and the loop went on to wait for the next host, so an abandoned job
+        // ran on through all its remaining hosts. Five hosts each hanging for 30s here would
+        // take the old code up to 150s (5s per-host timeout aside); it must now stop at once,
+        // with the interrupt flag still set and the host tasks themselves interrupted.
+        java.util.concurrent.CountDownLatch tasksStarted = new java.util.concurrent.CountDownLatch(2);
+        java.util.concurrent.atomic.AtomicInteger tasksInterrupted = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
+        java.util.concurrent.atomic.AtomicBoolean interruptFlagKept = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread jobThread = new Thread(() -> {
+            try {
+                HostFanOut.run(
+                        "root.example.com",
+                        List.of("a.example.com", "b.example.com", "c.example.com", "d.example.com"),
+                        40,
+                        2,
+                        30,
+                        hostname -> {
+                            tasksStarted.countDown();
+                            try {
+                                Thread.sleep(30_000);
+                            } catch (InterruptedException e) {
+                                tasksInterrupted.incrementAndGet();
+                                throw e;
+                            }
+                            return List.of(fakeFinding(hostname));
+                        });
+            } catch (Throwable t) {
+                thrown.set(t);
+            } finally {
+                interruptFlagKept.set(Thread.currentThread().isInterrupted());
+            }
+        });
+        jobThread.start();
+        assertThat(tasksStarted.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        long start = System.nanoTime();
+        jobThread.interrupt();
+        jobThread.join(5_000);
+
+        assertThat(jobThread.isAlive()).as("fan-out still running after its thread was interrupted").isFalse();
+        assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(2_000);
+        assertThat(thrown.get()).isInstanceOf(ScanModuleException.class).hasMessageContaining("interrupted");
+        assertThat(interruptFlagKept).isTrue();
+        // pool.shutdownNow() in the finally interrupts the host tasks that were mid-flight.
+        org.assertj.core.api.Assertions.assertThat(tasksInterrupted.get()).isEqualTo(2);
+    }
+
+    @Test
+    void runPerHost_interruptingTheWaitingThread_endsTheFanOutToo() throws Exception {
+        java.util.concurrent.CountDownLatch started = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
+        Thread jobThread = new Thread(() -> {
+            try {
+                HostFanOut.runPerHost("root.example.com", List.of("a.example.com"), 40, 2, 30, hostname -> {
+                    started.countDown();
+                    Thread.sleep(30_000);
+                    return hostname;
+                });
+            } catch (Throwable t) {
+                thrown.set(t);
+            }
+        });
+        jobThread.start();
+        assertThat(started.await(5, java.util.concurrent.TimeUnit.SECONDS)).isTrue();
+
+        jobThread.interrupt();
+        jobThread.join(5_000);
+
+        assertThat(jobThread.isAlive()).isFalse();
+        assertThat(thrown.get()).isInstanceOf(ScanModuleException.class).hasMessageContaining("interrupted");
+    }
 }

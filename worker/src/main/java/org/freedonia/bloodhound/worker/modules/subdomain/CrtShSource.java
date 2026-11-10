@@ -47,6 +47,14 @@ public class CrtShSource implements SubdomainSource {
      */
     private static final int BODY_CHAR_CAP = 5_000_000;
 
+    /**
+     * Connect + headers + the whole (up to {@link #BODY_CHAR_CAP}) body - see
+     * {@link SafeHttpGet#send} for why the 30s request timeout below is not that. crt.sh is slow
+     * and its answers for a heavily-certificated domain are megabytes, so this is generous; it
+     * exists so a crt.sh that stalls mid-body costs SUBDOMAIN_ENUM 90 seconds, not the job.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(90);
+
     private final HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(10))
             .build();
@@ -70,7 +78,7 @@ public class CrtShSource implements SubdomainSource {
                 .header("User-Agent", ScanUserAgent.VALUE)
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         if (response.statusCode() / 100 != 2) {
             response.body().close();
             throw new IOException("crt.sh returned HTTP " + response.statusCode() + " for " + rootDomain);

@@ -627,4 +627,39 @@ class HttpHeaderParserTest {
         assertThat(ruleIds(HttpHeaderParser.parse("example.com", withCors(null))))
                 .doesNotContain("CORS_CREDENTIALED_ORIGIN_REFLECTION");
     }
+
+    // ---- VERSION_LIKE was \\d+\\.\\d+, quadratic on a long digit run; it is now \\d\\.\\d,
+    // which answers find() identically. Both halves of that claim:
+
+    @Test
+    void serverBannerOfThreeHundredThousandDigits_isParsedInMilliseconds() {
+        Map<String, String> h = allSecureHeaders();
+        h.put("server", "1".repeat(300_000));
+        h.put("x-powered-by", "9".repeat(50_000) + ".");
+        FetchResult result = new FetchResult(true, h, List.of());
+        HttpHeaderParser.parse("example.com", new FetchResult(true, allSecureHeaders(), List.of())); // warm-up
+
+        long start = System.nanoTime();
+        List<String> ids = ruleIds(HttpHeaderParser.parse("example.com", result));
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+        assertThat(ids).doesNotContain("HEADER_SERVER_BANNER_VERBOSE");
+        assertThat(elapsedMs).isLessThan(1_000);
+    }
+
+    @Test
+    void versionLikeBanners_areClassifiedExactlyAsBefore() {
+        java.util.regex.Pattern original = java.util.regex.Pattern.compile("\\d+\\.\\d+");
+        for (String banner : List.of(
+                "Apache/2.4.41 (Ubuntu)", "nginx/1.18.0", "PHP/7.4.3", "Microsoft-IIS/10.0", "openresty/1.21.4.1",
+                "cloudflare", "nginx", "Apache", "gws", "AmazonS3", "Server 2", "v2", "1.", ".5", "1 . 5", "10.x",
+                "build 20240101", "a1.b2", "0.0", "ECS (dcb/7F84)", "Jetty(9.4.z-SNAPSHOT)", "Jetty(9.4.51.v20230217)")) {
+            Map<String, String> h = allSecureHeaders();
+            h.put("server", banner);
+            boolean flagged = ruleIds(HttpHeaderParser.parse("example.com", new FetchResult(true, h, List.of())))
+                    .contains("HEADER_SERVER_BANNER_VERBOSE");
+
+            assertThat(flagged).as(banner).isEqualTo(original.matcher(banner).find());
+        }
+    }
 }

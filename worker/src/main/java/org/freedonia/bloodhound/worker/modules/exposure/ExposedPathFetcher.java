@@ -1,5 +1,7 @@
 package org.freedonia.bloodhound.worker.modules.exposure;
 
+import org.freedonia.bloodhound.worker.modules.common.LinearTagScan;
+import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.DatagramPacket;
@@ -26,7 +28,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
@@ -52,6 +53,17 @@ public class ExposedPathFetcher {
     private static final int DEFAULT_PORT_CONNECT_TIMEOUT_S = 5;
     private static final int ALT_PORT_CONNECT_TIMEOUT_S = 3;
     private static final int REQUEST_TIMEOUT_S = 6;
+
+    /**
+     * Connect + headers + body for one HTTP probe - see SafeHttpGet#send. REQUEST_TIMEOUT_S on
+     * the request only bounds the wait for headers; reading up to BODY_LIMIT_BYTES of body (or
+     * discarding all of it, for skipBody probes) had no time limit at all. Most probes run on
+     * the catalog pool, where fetch()'s 30-second Future.get at least stopped waiting for a
+     * stalled one - but the baseline probe, the homepage fetch behind the script-URL checks and
+     * the RabbitMQ probe run directly on the job thread, where a body that never ended held the
+     * whole EXPOSURE_CHECKS job (and, before the per-job deadline existed, the worker).
+     */
+    private static final Duration PROBE_TOTAL_DEADLINE = Duration.ofSeconds(15);
 
     /**
      * Accept-all, scoped to this file's one altPortHttps=true probe (Kubernetes), where "can we
@@ -288,6 +300,9 @@ public class ExposedPathFetcher {
 
     /** Same-host {@code <script src>} URLs referenced by the homepage, capped and bounded - the input to EXPOSURE_JS_SOURCE_MAP. */
     private static final Pattern SCRIPT_SRC_PATTERN = Pattern.compile("(?i)<script\\b[^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']");
+
+    /** The prefix of {@link #SCRIPT_SRC_PATTERN} that marks where a candidate tag starts - see {@link LinearTagScan}, which is how the pattern is applied (a plain find() loop over it is quadratic on a crafted page). */
+    private static final Pattern SCRIPT_TAG_OPEN = Pattern.compile("(?i)<script\\b");
     private static final int MAX_SOURCE_MAP_PROBES = 6;
 
     /** The two script-URL-keyed probe maps that share one homepage fetch + script-URL extraction - see {@link #fetchScriptRelatedCandidates}. */
@@ -343,23 +358,22 @@ public class ExposedPathFetcher {
     private static Set<String> extractSameHostScriptUrls(String hostname, String homepageUrl, String body) {
         URI base = URI.create(homepageUrl);
         Set<String> result = new LinkedHashSet<>();
-        Matcher m = SCRIPT_SRC_PATTERN.matcher(body);
-        while (m.find() && result.size() < MAX_SOURCE_MAP_PROBES) {
+        LinearTagScan.forEachMatch(SCRIPT_TAG_OPEN, SCRIPT_SRC_PATTERN, body, m -> {
             String src = m.group(1);
-            if (src.startsWith("data:")) {
-                continue;
-            }
-            try {
-                URI resolved = base.resolve(src);
-                if (hostname.equalsIgnoreCase(resolved.getHost())
-                        && resolved.getPath() != null
-                        && resolved.getPath().endsWith(".js")) {
-                    result.add(resolved.toString());
+            if (!src.startsWith("data:")) {
+                try {
+                    URI resolved = base.resolve(src);
+                    if (hostname.equalsIgnoreCase(resolved.getHost())
+                            && resolved.getPath() != null
+                            && resolved.getPath().endsWith(".js")) {
+                        result.add(resolved.toString());
+                    }
+                } catch (Exception ignored) {
+                    // an unparseable src attribute just isn't probed - not fatal to the rest of the page
                 }
-            } catch (Exception ignored) {
-                // an unparseable src attribute just isn't probed - not fatal to the rest of the page
             }
-        }
+            return result.size() < MAX_SOURCE_MAP_PROBES;
+        });
         return result;
     }
 
@@ -458,7 +472,8 @@ public class ExposedPathFetcher {
         }
 
         if (skipBody) {
-            HttpResponse<Void> response = client.send(builder.build(), HttpResponse.BodyHandlers.discarding());
+            HttpResponse<Void> response = SafeHttpGet.send(
+                    client, builder.build(), HttpResponse.BodyHandlers.discarding(), PROBE_TOTAL_DEADLINE);
             return new ProbeResponse(
                     response.statusCode(),
                     response.headers().firstValue("content-type").orElse(null),
@@ -467,7 +482,8 @@ public class ExposedPathFetcher {
                     uri.toString());
         }
 
-        HttpResponse<InputStream> response = client.send(builder.build(), HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(
+                client, builder.build(), HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
         byte[] buf = new byte[BODY_LIMIT_BYTES];
         int read;
         try (InputStream is = response.body()) {
@@ -567,10 +583,13 @@ public class ExposedPathFetcher {
                     .header("Authorization", "Basic " + credential)
                     .GET()
                     .build();
-            HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
-            String body = response.body() == null
-                    ? ""
-                    : response.body().substring(0, Math.min(response.body().length(), BODY_LIMIT_BYTES));
+            // Capped, deadline-bound read. This was BodyHandlers.ofString() followed by a
+            // substring: the whole response was buffered first - unbounded in memory, and (the
+            // request timeout stopping at headers) unbounded in time - and only then truncated.
+            // Anything listening on a scanned host's port 15672 chooses what it sends back.
+            HttpResponse<InputStream> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
+            String body = SafeHttpGet.readCappedUtf8(response.body(), BODY_LIMIT_BYTES);
             return new ProbeResponse(
                     response.statusCode(), response.headers().firstValue("content-type").orElse(null),
                     (long) body.length(), body, uri.toString());

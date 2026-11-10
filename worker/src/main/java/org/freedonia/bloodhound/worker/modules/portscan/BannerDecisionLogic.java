@@ -18,6 +18,19 @@ public final class BannerDecisionLogic {
     public record ServiceGuess(String name, String product, String version) {}
 
     private static final Pattern OPENSSH_VERSION = Pattern.compile("OpenSSH_([\\w.]+)");
+    /**
+     * Longest Server header {@link #fromHttpServerHeader} will try to split into product and
+     * version; anything longer is reported whole, exactly as a header the pattern does not match
+     * already is. {@link #SERVER_HEADER} is linear on a single-line value, but its trailing
+     * {@code (.*)$} cannot cross a line break, and when the value contains one the engine
+     * retries every shorter product and version prefix, rescanning the rest each time -
+     * quadratic in the header's length. The value comes out of zgrab2's JSON for a scanned host
+     * (so it can contain escaped line breaks, and can be most of that output's 1 MB cap), and
+     * regex matching cannot be interrupted. A real Server header is tens of characters; at this
+     * cap the worst case is about a million steps.
+     */
+    static final int MAX_PARSED_SERVER_HEADER_CHARS = 1_000;
+
     private static final Pattern SERVER_HEADER = Pattern.compile("^([^/\\s]+)(?:/(\\S+))?(.*)$");
 
     private BannerDecisionLogic() {}
@@ -53,6 +66,9 @@ public final class BannerDecisionLogic {
     /** e.g. "Apache/2.4.7 (Ubuntu)" -&gt; product="Apache", version="2.4.7 (Ubuntu)". */
     public static ServiceGuess fromHttpServerHeader(String serverHeader) {
         String trimmed = serverHeader.strip();
+        if (trimmed.length() > MAX_PARSED_SERVER_HEADER_CHARS) {
+            return new ServiceGuess("http", trimmed, null);
+        }
         Matcher m = SERVER_HEADER.matcher(trimmed);
         if (m.matches() && m.group(2) != null) {
             String version = (m.group(2) + m.group(3)).strip();

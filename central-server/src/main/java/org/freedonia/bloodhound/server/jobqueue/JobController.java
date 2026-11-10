@@ -71,7 +71,7 @@ public class JobController {
 
     @PostMapping("/claim")
     public List<ClaimedJobDto> claim(@Valid @RequestBody ClaimJobsRequest request) {
-        return jobClaimService.claim(request.workerId(), request.capacity()).stream()
+        return jobClaimService.claim(request.workerId(), request.capacity(), request.maxJobDeadlineSeconds()).stream()
                 .map(job -> new ClaimedJobDto(
                         job.id(),
                         job.targetId(),

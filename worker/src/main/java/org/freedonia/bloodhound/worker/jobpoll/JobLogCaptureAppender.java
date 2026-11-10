@@ -8,7 +8,8 @@ import java.time.format.DateTimeFormatter;
 
 /**
  * Feeds every log event this worker JVM produces through {@link JobLogCapture#record}, which is
- * a no-op unless a job is currently executing on the emitting thread. Registered by {@link
+ * a no-op unless the emitting thread is attached to a job's capture session (the job's own
+ * execution thread, and the polling thread while it waits on that job). Registered by {@link
  * JobLogCaptureInstaller} alongside Spring Boot's own default console appender - this doesn't
  * replace or filter console output, it's purely an additional sink.
  */

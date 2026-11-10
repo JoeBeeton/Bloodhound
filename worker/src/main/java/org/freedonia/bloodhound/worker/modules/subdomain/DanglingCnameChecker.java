@@ -32,6 +32,14 @@ class DanglingCnameChecker {
     private static final int POOL_SIZE = 10;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
+    /**
+     * Connect + headers + body for one takeover-fingerprint fetch - see SafeHttpGet#send for why
+     * {@link #TIMEOUT} on the request is not that. Inside the 30 seconds {@link #checkAll} waits
+     * for each check, so a host that stalls mid-body ends its own fetch (and frees its pool
+     * thread and connection) instead of being abandoned still running.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(25);
+
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
 
     Map<String, Result> checkAll(Map<String, String> hostnameToCname) {
@@ -93,7 +101,7 @@ class DanglingCnameChecker {
             // buffers the ENTIRE response into memory with no size limit - a scanned target
             // could stream gigabytes within the request timeout and exhaust the shared worker
             // JVM's heap.
-            HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
             return SafeHttpGet.readCappedUtf8(response.body(), BODY_CHAR_CAP);
         } catch (Exception e) {
             return null;

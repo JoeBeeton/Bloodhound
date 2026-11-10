@@ -8,6 +8,7 @@ import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
@@ -83,7 +84,15 @@ class JobPollingLoopTest {
 
     private JobPollingLoop loop(ScanModule... modules) {
         ScanModuleRegistry registry = new ScanModuleRegistry(List.of(modules));
-        return new JobPollingLoop(centralServerClient, registry, heartbeatSender, "worker-1", 1);
+        // Deadlines far beyond anything these stub modules take, and an exit that fails the test
+        // if it is ever reached: this class covers the ordinary dispatch paths, which must not
+        // go anywhere near the deadline machinery (JobPollingLoopDeadlineTest covers that).
+        JobDeadlines deadlines =
+                new JobDeadlines(Duration.ofMinutes(5), Map.of(), Duration.ofSeconds(30), Duration.ofSeconds(30));
+        WorkerProcessExit mustNotExit = (status, reason) -> {
+            throw new AssertionError("unexpected worker exit(" + status + "): " + reason);
+        };
+        return new JobPollingLoop(centralServerClient, registry, heartbeatSender, "worker-1", 1, deadlines, mustNotExit);
     }
 
     @SuppressWarnings("unchecked")

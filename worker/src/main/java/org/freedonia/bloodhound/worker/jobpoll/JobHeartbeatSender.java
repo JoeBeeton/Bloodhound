@@ -13,9 +13,19 @@ import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 /**
- * Sends {@code PATCH /jobs/{id}/heartbeat} on a fixed interval for as long as
- * a module's {@code execute()} call is still in flight, so the central-server
- * lease reaper never reclaims a job that's still genuinely running.
+ * Sends {@code PATCH /jobs/{id}/heartbeat} on a fixed interval while a job is
+ * executing, so the central-server lease reaper doesn't reclaim a job that's
+ * still genuinely running.
+ *
+ * <p>"Genuinely running" is not something a heartbeat can establish on its
+ * own: it is sent from this class's own thread and says only that the worker
+ * JVM is alive, not that the job is getting anywhere. It used to be sent for
+ * as long as {@code execute()} had not returned, with no upper limit, which
+ * meant a job hung forever on a hostile target kept a fresh lease forever
+ * and the reaper never fired. {@link JobPollingLoop} now stops the heartbeat
+ * (via {@link Handle#stop()}) the moment a job passes its deadline, before
+ * doing anything else about it, and central-server separately reaps any job
+ * held longer than its maximum run time whatever its heartbeats say.
  *
  * <p>Added in Milestone 8 after finding heartbeating had only ever been
  * wired up as a central-server endpoint - nothing on the worker side called

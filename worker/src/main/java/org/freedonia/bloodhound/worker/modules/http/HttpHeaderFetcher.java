@@ -30,6 +30,17 @@ public class HttpHeaderFetcher {
 
     private static final int MAX_REDIRECTS = 5;
 
+    /**
+     * Connect + headers + body for any one request this class makes - see
+     * {@link SafeHttpGet#send}. The 8-second request timeouts below only bound the wait for
+     * headers; every probe here that uses {@code discarding()} still has to sit through the whole
+     * body before it returns, and a host that never finishes sending one used to hold the probe
+     * until HostFanOut's per-host timeout cancelled the task. Shorter than that per-host timeout
+     * (30s, HttpHeaderModule) so one stalled probe fails on its own rather than taking the rest
+     * of the host's checks with it.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(20);
+
     private final HttpClient client = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(5))
             .followRedirects(HttpClient.Redirect.NEVER)
@@ -106,7 +117,8 @@ public class HttpHeaderFetcher {
                     .header("Origin", CORS_PROBE_ORIGIN)
                     .GET()
                     .build();
-            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+            HttpResponse<Void> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.discarding(), TOTAL_DEADLINE);
             return new FetchResult.CorsProbe(
                     response.headers().firstValue("access-control-allow-origin").orElse(null),
                     response.headers().firstValue("access-control-allow-credentials").orElse(null));
@@ -130,7 +142,8 @@ public class HttpHeaderFetcher {
                     .header("User-Agent", ScanUserAgent.VALUE)
                     .GET()
                     .build();
-            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+            HttpResponse<Void> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.discarding(), TOTAL_DEADLINE);
             return new FetchResult.PlainHttpProbe(
                     response.statusCode(), response.headers().firstValue("location").orElse(null));
         } catch (Exception e) {
@@ -157,7 +170,8 @@ public class HttpHeaderFetcher {
                     .header("X-Bh-Trace-Probe", TRACE_PROBE_MARKER)
                     .method("TRACE", HttpRequest.BodyPublishers.noBody())
                     .build();
-            HttpResponse<java.io.InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<java.io.InputStream> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
             String body = SafeHttpGet.readCappedUtf8(response.body(), 10_000);
             return new FetchResult.TraceProbe(response.statusCode(), body.contains(TRACE_PROBE_MARKER));
         } catch (Exception e) {
@@ -196,7 +210,11 @@ public class HttpHeaderFetcher {
                             .header("User-Agent", ScanUserAgent.VALUE)
                             .GET()
                             .build();
-                    HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+                    // The remaining probe budget is the total deadline for this hop, body included:
+                    // the per-request timeout above stops at headers, so without this a hop whose
+                    // body never ends would overrun OPEN_REDIRECT_BUDGET by however long it liked.
+                    HttpResponse<Void> response = SafeHttpGet.send(
+                            client, request, HttpResponse.BodyHandlers.discarding(), Duration.ofNanos(remaining));
                     String location = response.headers().firstValue("location").orElse(null);
                     if (response.statusCode() < 300 || response.statusCode() >= 400 || location == null) {
                         break;
@@ -225,6 +243,7 @@ public class HttpHeaderFetcher {
                 client,
                 url,
                 Duration.ofSeconds(8),
+                TOTAL_DEADLINE,
                 ScanUserAgent.VALUE,
                 HttpResponse.BodyHandlers.discarding(),
                 MAX_REDIRECTS);

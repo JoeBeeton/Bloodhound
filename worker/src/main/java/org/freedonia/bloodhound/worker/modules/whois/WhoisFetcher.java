@@ -1,5 +1,6 @@
 package org.freedonia.bloodhound.worker.modules.whois;
 
+import org.freedonia.bloodhound.common.net.IoDeadline;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
@@ -31,6 +32,20 @@ public class WhoisFetcher {
     private static final Duration TIMEOUT = Duration.ofSeconds(8);
     private static final int WHOIS_PORT = 43;
     private static final int SOCKET_TIMEOUT_MS = 8000;
+
+    /** Connect + headers + body for one RDAP fetch - {@link #TIMEOUT} only bounds the wait for headers, see SafeHttpGet#send. */
+    private static final Duration HTTP_TOTAL_DEADLINE = Duration.ofSeconds(20);
+
+    /**
+     * Total time for one port-43 exchange. {@link #SOCKET_TIMEOUT_MS} bounds each read, not the
+     * conversation: {@link #queryWhoisServer} reads until the server closes or
+     * {@link #MAX_RESPONSE_BYTES} arrive, and a server sending a byte every few seconds satisfies
+     * every individual read while taking days to get there (see {@link IoDeadline}). The servers
+     * are IANA's and a TLD registry's rather than the scanned target, so this is a broken-server
+     * guard more than an attack one - WHOIS runs directly on the job thread, where a stall is
+     * the whole job.
+     */
+    private static final Duration WHOIS_EXCHANGE_DEADLINE = Duration.ofSeconds(30);
 
     /**
      * A security review found both queryWhoisServer (raw port-43 sockets) and get (RDAP HTTP
@@ -99,7 +114,8 @@ public class WhoisFetcher {
         // are "whois.iana.org" and a referral server parsed from IANA's own authoritative
         // response, not attacker-influenced target data the way a scanned hostname/subdomain is
         // elsewhere - but worth the same guard for consistency and defense in depth).
-        try (Socket socket = new Socket()) {
+        try (Socket socket = new Socket();
+                IoDeadline.Guard deadline = IoDeadline.closeAfter(socket, WHOIS_EXCHANGE_DEADLINE)) {
             InetAddress resolved = SafeAddressValidator.resolveSafeAddress(server);
             socket.connect(new InetSocketAddress(resolved, WHOIS_PORT), SOCKET_TIMEOUT_MS);
             socket.setSoTimeout(SOCKET_TIMEOUT_MS);
@@ -115,7 +131,7 @@ public class WhoisFetcher {
                 .header("User-Agent", ScanUserAgent.VALUE)
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), HTTP_TOTAL_DEADLINE);
         if (response.statusCode() != 200) {
             response.body().close();
             throw new IOException("HTTP " + response.statusCode() + " from " + url);

@@ -109,4 +109,67 @@ class SecretPatternScannerTest {
         assertThat(matches).extracting(SecretPatternScanner.Match::patternName)
                 .contains("AWS Access Key ID", "Private Key Block");
     }
+
+    // ---- Regex time bounds. A security review measured the Credential-Embedded URL pattern at
+    // 27 seconds on 64 KB of the letter "a", growing with the square of the length, in a call
+    // that cannot be interrupted; bodies of up to 1 MB reach this scanner.
+
+    private static long millisToScan(String body) {
+        long start = System.nanoTime();
+        SecretPatternScanner.scan(body);
+        return (System.nanoTime() - start) / 1_000_000;
+    }
+
+    @Test
+    void adversarialBody_64KbOfTheLetterA_completesInMilliseconds() {
+        SecretPatternScanner.scan("warm-up postgres://u:p@h");
+
+        assertThat(millisToScan("a".repeat(64 * 1024))).isLessThan(500);
+    }
+
+    @Test
+    void adversarialBody_atTheOneMegabyteCap_inSeveralShapes_staysFast() {
+        SecretPatternScanner.scan("warm-up postgres://u:p@h");
+        int cap = 1_000_000;
+
+        // Every pattern in the scanner runs over each of these; none may be super-linear.
+        assertThat(millisToScan("a".repeat(cap))).isLessThan(2_000);
+        assertThat(millisToScan("a+.-0".repeat(cap / 5))).isLessThan(2_000);
+        assertThat(millisToScan("a://".repeat(cap / 4))).isLessThan(2_000);
+        assertThat(millisToScan("a://b:".repeat(cap / 6))).isLessThan(2_000);
+        assertThat(millisToScan("x://u:" + "p".repeat(cap))).isLessThan(2_000);
+        assertThat(millisToScan("token = '" + "A".repeat(cap))).isLessThan(2_000);
+        assertThat(millisToScan(("secret" + " ".repeat(94)).repeat(cap / 100))).isLessThan(2_000);
+        assertThat(millisToScan("aws_secret_access_key".repeat(cap / 21))).isLessThan(2_000);
+    }
+
+    @Test
+    void credentialUrl_stillMatched_forEveryCommonScheme_afterBoundingTheSchemeLength() {
+        for (String scheme : List.of("postgres", "postgresql", "mysql", "mongodb", "mongodb+srv", "redis", "rediss",
+                "amqp", "amqps", "https", "http", "ftp", "sftp", "smtp", "ldap", "jdbc-secretsmanager")) {
+            String body = "URL=" + scheme + "://appuser:hunter2verylongpassword@db.internal.example.com:5432/app\n";
+            assertThat(SecretPatternScanner.scan(body))
+                    .as(scheme)
+                    .extracting(SecretPatternScanner.Match::patternName)
+                    .contains("Credential-Embedded URL");
+        }
+    }
+
+    @Test
+    void credentialUrl_stillMatched_whenPrecededByALongRunOfSchemeCharacters() {
+        // The bound is on how far back from "://" a match may START, not on what precedes it:
+        // a minified blob running straight into the URL is still a finding.
+        String body = "x".repeat(5_000) + "postgres://appuser:hunter2verylongpassword@db.internal.example.com/app";
+
+        assertThat(SecretPatternScanner.scan(body))
+                .extracting(SecretPatternScanner.Match::patternName)
+                .contains("Credential-Embedded URL");
+    }
+
+    @Test
+    void urlWithoutEmbeddedCredentials_stillNotMatched() {
+        assertThat(SecretPatternScanner.scan("see https://example.com/docs and mailto:someone@example.com"))
+                .extracting(SecretPatternScanner.Match::patternName)
+                .doesNotContain("Credential-Embedded URL");
+    }
 }

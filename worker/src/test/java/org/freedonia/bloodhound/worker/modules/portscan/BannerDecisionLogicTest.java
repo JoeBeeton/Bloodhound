@@ -79,4 +79,44 @@ class BannerDecisionLogicTest {
         assertThat(guess.product()).isEqualTo("cloudflare");
         assertThat(guess.version()).isNull();
     }
+
+    @Test
+    void serverHeader_megabyteWithAnEmbeddedLineBreak_isNotParsed_andReturnsInMilliseconds() {
+        // SERVER_HEADER's trailing (.*)$ cannot cross a line break; on a long value containing
+        // one the engine retried every shorter product/version split - quadratic, and regex
+        // matching cannot be interrupted. The value is whatever a scanned host's port answered
+        // with, via zgrab2's JSON (1 MB cap).
+        String hostile = "a".repeat(500_000) + "/" + "b".repeat(500_000) + "\nx";
+        BannerDecisionLogic.fromHttpServerHeader("Apache/2.4.7 (Ubuntu)"); // warm-up
+
+        long start = System.nanoTime();
+        var guess = BannerDecisionLogic.fromHttpServerHeader(hostile);
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+        assertThat(elapsedMs).isLessThan(1_000);
+        // Reported whole, like any other header the pattern does not match.
+        assertThat(guess.version()).isNull();
+        assertThat(guess.product()).hasSize(hostile.length());
+    }
+
+    @Test
+    void serverHeader_atTheParseLimit_withALineBreak_isStillFast() {
+        String worstCaseStillParsed = "a".repeat(498) + "/" + "b".repeat(498) + "\nx";
+        assertThat(worstCaseStillParsed.length()).isLessThanOrEqualTo(BannerDecisionLogic.MAX_PARSED_SERVER_HEADER_CHARS);
+
+        long start = System.nanoTime();
+        BannerDecisionLogic.fromHttpServerHeader(worstCaseStillParsed);
+        long elapsedMs = (System.nanoTime() - start) / 1_000_000;
+
+        assertThat(elapsedMs).isLessThan(1_000);
+    }
+
+    @Test
+    void serverHeader_longButRealistic_isStillSplitIntoProductAndVersion() {
+        var guess = BannerDecisionLogic.fromHttpServerHeader(
+                "Apache/2.4.57 (Unix) OpenSSL/3.0.11 mod_fcgid/2.3.9 PHP/8.2.12 mod_perl/2.0.12 Perl/v5.36.0");
+
+        assertThat(guess.product()).isEqualTo("Apache");
+        assertThat(guess.version()).startsWith("2.4.57 (Unix) OpenSSL/3.0.11").endsWith("Perl/v5.36.0");
+    }
 }

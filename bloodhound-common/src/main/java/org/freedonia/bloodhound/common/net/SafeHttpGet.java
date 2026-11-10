@@ -1,18 +1,28 @@
 package org.freedonia.bloodhound.common.net;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.URI;
 import java.net.UnknownHostException;
 import java.net.http.HttpClient;
+import java.net.http.HttpHeaders;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import javax.net.ssl.SSLSession;
 
 /**
  * GET with manually-followed, SSRF-guarded redirects: every hop's host is
@@ -25,6 +35,10 @@ import java.util.Optional;
  * findings/evidence data as if it came from the target itself. The client
  * passed in must have {@code Redirect.NEVER} configured; redirect handling
  * happens entirely here, one validated hop at a time.
+ *
+ * <p>Also home to {@link #send}, the total-deadline transport every outbound HTTP exchange in the
+ * worker goes through (the redirect-following entry points here included) - see its javadoc for
+ * why {@code HttpRequest.timeout} alone is not a deadline.
  *
  * <p>This closes the practical exploit path (a target's DNS answering with a
  * safe address at redirect time) but is not a full DNS-rebinding defense:
@@ -39,35 +53,282 @@ public final class SafeHttpGet {
 
     private SafeHttpGet() {}
 
+    /**
+     * Sends one request under a single TOTAL deadline covering connect, TLS, request, response
+     * headers AND the response body - the one place every outbound HTTP exchange in the worker
+     * goes through, so "a scanned host cannot hold a thread for longer than N seconds" is enforced
+     * here rather than re-derived (or forgotten) at each call site.
+     *
+     * <p>Why this exists: {@link HttpRequest.Builder#timeout} only bounds the wait for response
+     * HEADERS. A security review measured (JDK 25.0.5, 2-second timeout) that a server which sends
+     * headers promptly and then trickles or stalls the body keeps {@code ofInputStream()} +
+     * {@code readNBytes}, {@code ofString()} and {@code discarding()} blocked for as long as it
+     * likes - a size cap ({@link #readCappedUtf8}) bounds memory, not time. One static file on any
+     * tracked domain (competitor/watchlist domains included, which nobody had to authorize) was
+     * enough to take a worker out of service until someone restarted the container.
+     *
+     * <p>How the deadline is enforced, per body-handling mode (each one verified against a
+     * trickling loopback server in {@code SafeHttpGetDeadlineTest}, including that the server
+     * sees the connection drop, i.e. the exchange is really aborted and not just abandoned):
+     * <ul>
+     *   <li>Handlers that only complete once the whole body has arrived ({@code ofString()},
+     *       {@code discarding()}, {@code ofByteArray()}): the exchange runs via
+     *       {@link HttpClient#sendAsync} and is awaited for at most the deadline; on expiry the
+     *       returned future is cancelled, which makes the JDK client abort the exchange and close
+     *       the connection.
+     *   <li>{@code ofInputStream()}, whose future completes at headers and leaves the body to be
+     *       read by the caller afterwards: the returned response's body is wrapped in a stream
+     *       that a shared watchdog thread closes when the same deadline passes. Closing the JDK's
+     *       response stream cancels the underlying subscription (dropping the connection) and
+     *       makes a read blocked on it throw; the wrapper turns that into an
+     *       {@link HttpTimeoutException} so a deadline is never mistaken for a short, complete
+     *       body. Callers keep reading it with {@link #readCappedUtf8}/{@link #readCappedBytes}
+     *       exactly as before - the size cap and the time cap are independent.
+     * </ul>
+     *
+     * <p>Any per-request {@link HttpRequest.Builder#timeout} already on {@code request} is left
+     * alone and still applies to the headers phase; {@code totalDeadline} is the outer bound. An
+     * interrupt of the calling thread also aborts the exchange (and is rethrown), which is what
+     * lets {@code HostFanOut}'s per-host cancel and the worker's per-job deadline stop a fetch.
+     *
+     * <p>No SSRF check happens here - this is the transport primitive. Callers fetching a
+     * target-influenced URL either go through {@link #get}, which validates every hop, or run
+     * their own {@link SafeAddressValidator} check first, exactly as they did before this method
+     * existed.
+     *
+     * @throws HttpTimeoutException if the deadline passes before the response (headers, and for
+     *     non-streaming handlers the body) is complete
+     */
+    public static <T> HttpResponse<T> send(
+            HttpClient client, HttpRequest request, HttpResponse.BodyHandler<T> bodyHandler, Duration totalDeadline)
+            throws IOException, InterruptedException {
+        return sendBy(client, request, bodyHandler, System.nanoTime() + totalDeadline.toNanos(), totalDeadline);
+    }
+
+    /**
+     * {@link #send} against an absolute {@link System#nanoTime()} deadline, so a multi-request
+     * operation (a redirect chain) can hold every hop and the final body to ONE budget instead of
+     * granting each hop a fresh one.
+     */
+    private static <T> HttpResponse<T> sendBy(
+            HttpClient client,
+            HttpRequest request,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            long deadlineNanos,
+            Duration totalDeadline)
+            throws IOException, InterruptedException {
+        long remainingNanos = deadlineNanos - System.nanoTime();
+        if (remainingNanos <= 0) {
+            throw deadlineExceeded(request.uri(), totalDeadline, null);
+        }
+        CompletableFuture<HttpResponse<T>> exchange = client.sendAsync(request, bodyHandler);
+        HttpResponse<T> response;
+        try {
+            response = exchange.get(remainingNanos, TimeUnit.NANOSECONDS);
+        } catch (TimeoutException e) {
+            // Cancelling the future sendAsync returned is what aborts the exchange and releases
+            // the connection (verified, see SafeHttpGetDeadlineTest) - merely abandoning it would
+            // leave the HttpClient's selector thread reading the tarpit's body indefinitely.
+            exchange.cancel(true);
+            throw deadlineExceeded(request.uri(), totalDeadline, null);
+        } catch (InterruptedException e) {
+            exchange.cancel(true);
+            throw e;
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            // Rethrown as the type the synchronous send() would have thrown (ConnectException,
+            // HttpTimeoutException for the headers timeout, SSLException, ...) so every existing
+            // catch block at the call sites keeps meaning what it meant.
+            if (cause instanceof IOException io) {
+                throw io;
+            }
+            if (cause instanceof RuntimeException runtime) {
+                throw runtime;
+            }
+            if (cause instanceof Error error) {
+                throw error;
+            }
+            throw new IOException(cause);
+        }
+        if (response.body() instanceof InputStream stream) {
+            DeadlineInputStream bounded = new DeadlineInputStream(stream, request.uri(), totalDeadline, deadlineNanos);
+            @SuppressWarnings("unchecked")
+            T body = (T) bounded;
+            return new BodyReplacedResponse<>(response, body);
+        }
+        return response;
+    }
+
+    private static HttpTimeoutException deadlineExceeded(URI uri, Duration totalDeadline, Throwable cause) {
+        HttpTimeoutException timeout = new HttpTimeoutException("no complete response from " + uri.getHost()
+                + " within the " + totalDeadline.toMillis() + "ms total deadline (connect + headers + body)");
+        if (cause != null) {
+            timeout.initCause(cause);
+        }
+        return timeout;
+    }
+
+    /**
+     * One daemon thread for every in-flight streamed body in the JVM: all it ever does is close a
+     * stream at its deadline (a non-blocking subscription cancel inside the JDK client), so it
+     * cannot itself be held up by a slow host. Daemon so it never keeps a worker JVM alive;
+     * remove-on-cancel so the normal case (body read and closed long before its deadline) doesn't
+     * accumulate dead entries in the queue for the length of the deadline.
+     */
+    private static final ScheduledThreadPoolExecutor BODY_DEADLINE_WATCHDOG = newWatchdog();
+
+    private static ScheduledThreadPoolExecutor newWatchdog() {
+        ScheduledThreadPoolExecutor watchdog = new ScheduledThreadPoolExecutor(1, runnable -> {
+            Thread thread = new Thread(runnable, "http-body-deadline-watchdog");
+            thread.setDaemon(true);
+            return thread;
+        });
+        watchdog.setRemoveOnCancelPolicy(true);
+        return watchdog;
+    }
+
+    /**
+     * The body of a streamed response, bounded by the exchange's total deadline - see
+     * {@link #send}. Reads that complete before the deadline behave exactly like the stream
+     * underneath. Once the deadline passes the underlying stream is closed from the watchdog
+     * thread (unblocking any read parked on it) and every read from then on throws
+     * {@link HttpTimeoutException}, including a read that would otherwise have reported a clean
+     * end-of-stream: a body cut off by the deadline must never look like a complete one.
+     */
+    private static final class DeadlineInputStream extends FilterInputStream {
+
+        private final URI uri;
+        private final Duration totalDeadline;
+        private final ScheduledFuture<?> expiry;
+        private volatile boolean expired;
+
+        DeadlineInputStream(InputStream in, URI uri, Duration totalDeadline, long deadlineNanos) {
+            super(in);
+            this.uri = uri;
+            this.totalDeadline = totalDeadline;
+            this.expiry = BODY_DEADLINE_WATCHDOG.schedule(
+                    this::expire, Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+        }
+
+        private void expire() {
+            expired = true;
+            try {
+                in.close();
+            } catch (IOException ignored) {
+                // the point was to unblock the reader and drop the connection; nothing to report
+            }
+        }
+
+        @Override
+        public int read() throws IOException {
+            try {
+                int value = in.read();
+                failIfExpired(null);
+                return value;
+            } catch (HttpTimeoutException e) {
+                throw e;
+            } catch (IOException e) {
+                failIfExpired(e);
+                throw e;
+            }
+        }
+
+        @Override
+        public int read(byte[] buffer, int offset, int length) throws IOException {
+            try {
+                int count = in.read(buffer, offset, length);
+                failIfExpired(null);
+                return count;
+            } catch (HttpTimeoutException e) {
+                throw e;
+            } catch (IOException e) {
+                failIfExpired(e);
+                throw e;
+            }
+        }
+
+        private void failIfExpired(IOException cause) throws HttpTimeoutException {
+            if (expired) {
+                throw deadlineExceeded(uri, totalDeadline, cause);
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            expiry.cancel(false);
+            in.close();
+        }
+    }
+
+    /** {@code delegate} with its body swapped for the deadline-bound stream - everything else passes straight through. */
+    private record BodyReplacedResponse<T>(HttpResponse<T> delegate, T replacedBody) implements HttpResponse<T> {
+        @Override
+        public int statusCode() {
+            return delegate.statusCode();
+        }
+
+        @Override
+        public Optional<String> connectionLabel() {
+            return delegate.connectionLabel();
+        }
+
+        @Override
+        public HttpRequest request() {
+            return delegate.request();
+        }
+
+        @Override
+        public Optional<HttpResponse<T>> previousResponse() {
+            return delegate.previousResponse();
+        }
+
+        @Override
+        public HttpHeaders headers() {
+            return delegate.headers();
+        }
+
+        @Override
+        public T body() {
+            return replacedBody;
+        }
+
+        @Override
+        public Optional<SSLSession> sslSession() {
+            return delegate.sslSession();
+        }
+
+        @Override
+        public URI uri() {
+            return delegate.uri();
+        }
+
+        @Override
+        public HttpClient.Version version() {
+            return delegate.version();
+        }
+    }
+
+    /**
+     * @param requestTimeout per-hop wait for response headers ({@link HttpRequest.Builder#timeout}),
+     *     unchanged from before
+     * @param totalDeadline the budget for the WHOLE call: every redirect hop's connect and headers
+     *     plus the final response's body, see {@link #send}. Deliberately a required argument with
+     *     no defaulted overload - a fetch of target-controlled content with no total deadline is
+     *     the bug this parameter exists to make impossible to write.
+     */
     public static <T> HttpResponse<T> get(
             HttpClient client,
             String url,
             Duration requestTimeout,
+            Duration totalDeadline,
             String userAgent,
             HttpResponse.BodyHandler<T> bodyHandler,
             int maxRedirects)
             throws IOException, InterruptedException {
-        String currentUrl = url;
-        for (int hop = 0; hop <= maxRedirects; hop++) {
-            URI uri = URI.create(currentUrl);
-            requireSafeHost(uri.getHost());
-            HttpRequest request = HttpRequest.newBuilder(uri)
-                    .timeout(requestTimeout)
-                    .header("User-Agent", userAgent)
-                    .GET()
-                    .build();
-            HttpResponse<T> response = client.send(request, bodyHandler);
-            int status = response.statusCode();
-            if (status < 300 || status >= 400) {
-                return response;
-            }
-            Optional<String> location = response.headers().firstValue("location");
-            if (location.isEmpty()) {
-                return response;
-            }
-            currentUrl = uri.resolve(location.get()).toString();
-        }
-        throw new IOException("exceeded " + maxRedirects + " redirects following " + url);
+        return followRedirects(
+                        client, url, requestTimeout, totalDeadline, userAgent, bodyHandler, maxRedirects,
+                        SafeHttpGet::requireSafeHost)
+                .response();
     }
 
     /**
@@ -84,25 +345,55 @@ public final class SafeHttpGet {
      */
     public record RedirectChainResult<T>(HttpResponse<T> response, Map<String, String> allHopHeaders) {}
 
+    /** Same {@code requestTimeout}/{@code totalDeadline} contract as {@link #get}. */
     public static <T> RedirectChainResult<T> getWithRedirectChainHeaders(
             HttpClient client,
             String url,
             Duration requestTimeout,
+            Duration totalDeadline,
             String userAgent,
             HttpResponse.BodyHandler<T> bodyHandler,
             int maxRedirects)
             throws IOException, InterruptedException {
+        return followRedirects(
+                client, url, requestTimeout, totalDeadline, userAgent, bodyHandler, maxRedirects,
+                SafeHttpGet::requireSafeHost);
+    }
+
+    /** The per-hop host check - {@link #requireSafeHost} in production. A parameter only so the deadline tests can drive the real redirect loop against a loopback server, which the real check (correctly) refuses. */
+    @FunctionalInterface
+    interface HostCheck {
+        void require(String host) throws IOException;
+    }
+
+    /**
+     * The one redirect loop behind {@link #get} and {@link #getWithRedirectChainHeaders} (they
+     * used to be two copies of it). All hops share one deadline. A redirect hop's own body is
+     * closed before the next hop is requested when it is a stream: it was previously just
+     * dropped, leaving that connection held open until the remote end gave up on it.
+     */
+    static <T> RedirectChainResult<T> followRedirects(
+            HttpClient client,
+            String url,
+            Duration requestTimeout,
+            Duration totalDeadline,
+            String userAgent,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            int maxRedirects,
+            HostCheck hostCheck)
+            throws IOException, InterruptedException {
+        long deadlineNanos = System.nanoTime() + totalDeadline.toNanos();
         Map<String, String> allHopHeaders = new LinkedHashMap<>();
         String currentUrl = url;
         for (int hop = 0; hop <= maxRedirects; hop++) {
             URI uri = URI.create(currentUrl);
-            requireSafeHost(uri.getHost());
+            hostCheck.require(uri.getHost());
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(requestTimeout)
                     .header("User-Agent", userAgent)
                     .GET()
                     .build();
-            HttpResponse<T> response = client.send(request, bodyHandler);
+            HttpResponse<T> response = sendBy(client, request, bodyHandler, deadlineNanos, totalDeadline);
             response.headers().map().forEach((name, values) -> {
                 if (!values.isEmpty()) {
                     allHopHeaders.put(name.toLowerCase(), values.get(0));
@@ -115,6 +406,9 @@ public final class SafeHttpGet {
             Optional<String> location = response.headers().firstValue("location");
             if (location.isEmpty()) {
                 return new RedirectChainResult<>(response, allHopHeaders);
+            }
+            if (response.body() instanceof InputStream redirectBody) {
+                redirectBody.close();
             }
             currentUrl = uri.resolve(location.get()).toString();
         }
@@ -136,6 +430,11 @@ public final class SafeHttpGet {
      * regardless of how much more the server tries to send, and truncates silently rather than
      * throwing past the cap - a partial page is still useful for parsing (generator meta tags,
      * titles, etc. are typically near the top), unlike discarding everything.
+     *
+     * <p>This caps SIZE only. How long the read may take is bounded by the stream itself: a body
+     * obtained through {@link #send}/{@link #get} carries that exchange's total deadline (see
+     * {@link #send}); for anything else (a raw socket, a subprocess pipe) the caller must arrange
+     * its own bound, e.g. {@link IoDeadline}.
      */
     public static String readCappedUtf8(InputStream body, int maxBytes) throws IOException {
         return new String(readCappedBytes(body, maxBytes), StandardCharsets.UTF_8);

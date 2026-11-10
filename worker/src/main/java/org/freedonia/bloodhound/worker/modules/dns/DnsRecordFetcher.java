@@ -1,13 +1,12 @@
 package org.freedonia.bloodhound.worker.modules.dns;
 
+import java.io.InputStream;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
@@ -46,6 +45,16 @@ public class DnsRecordFetcher {
      */
     private static final List<String> COMMON_DKIM_SELECTORS =
             List.of("default", "google", "selector1", "selector2", "k1", "dkim");
+
+    /** Most MX records {@link #findDanglingMxHosts} will resolve per target - see the comment there. */
+    private static final int MAX_MX_HOSTS_EXAMINED = 20;
+
+    /**
+     * The MTA-STS policy probe end to end (connect, TLS, response headers) - see
+     * {@link #fetchesOk}. Total, per SafeHttpGet#send; the 6-second request timeout inside it
+     * only bounds the wait for headers once connected.
+     */
+    private static final Duration MTA_STS_TOTAL_DEADLINE = Duration.ofSeconds(10);
 
     private final FallbackDnsLookup dns = new FallbackDnsLookup(true);
     private final HttpClient httpClient;
@@ -88,108 +97,23 @@ public class DnsRecordFetcher {
 
         boolean wildcard = probeWildcard(hostname);
         List<String> danglingMx = findDanglingMxHosts(hostname);
-        List<String> danglingSpfIncludes = findDanglingSpfIncludes(txt);
+        // Both SPF checks follow include:/redirect= into other domains' records and are bounded
+        // by SpfWalker's budgets - see its class javadoc for what an unbounded walk allowed.
+        List<String> danglingSpfIncludes = SpfWalker.findDanglingIncludes(txt, this::queryTxt);
         SoaTiming soaTiming = querySoaRecord(hostname);
         Long soaSerial = soaTiming == null ? null : soaTiming.serial();
         boolean hasTopLevelSpf = txt.stream().anyMatch(t -> t.toLowerCase(java.util.Locale.ROOT).startsWith("v=spf1"));
-        SpfWalkResult spfWalk =
-                hasTopLevelSpf ? walkSpf(hostname, new java.util.HashSet<>(), 0) : new SpfWalkResult(0, false);
+        SpfWalker.Result spfWalk =
+                hasTopLevelSpf ? SpfWalker.walk(hostname, this::queryTxt) : new SpfWalker.Result(0, false, false);
         Integer spfLookupCount = hasTopLevelSpf ? spfWalk.lookupCount() : null;
 
         return new DnsRecords(
                 txt, dmarcTxt, caaPresent, dnskeyPresent, mtaStsTxt, mtaStsPolicy, tlsRpt, bimi, dkimSelectorsFound,
                 wildcard, danglingMx, danglingSpfIncludes, soaSerial, spfLookupCount, dkimRawTxtFound,
                 spfWalk.usesPtrMechanism(), soaTiming == null ? null : soaTiming.refreshSeconds(),
-                soaTiming == null ? null : soaTiming.retrySeconds());
+                soaTiming == null ? null : soaTiming.retrySeconds(), spfWalk.truncated());
     }
 
-    /** Defensive recursion cap for a malicious/circular include chain - RFC 7208's own limit is 10 total lookups, so a legitimate chain never approaches this depth; it exists purely to guarantee termination. */
-    private static final int MAX_SPF_RECURSION_DEPTH = 10;
-
-    /** Total RFC 7208 4.6.4 "lookup" mechanisms across the full chain, and whether any of them was the deprecated ptr mechanism (RFC 7208 5.5: "SHOULD NOT be used" - slow, unreliable, and some validators treat its mere presence as an automatic fail). */
-    private record SpfWalkResult(int lookupCount, boolean usesPtrMechanism) {
-        static SpfWalkResult combine(SpfWalkResult a, SpfWalkResult b) {
-            return new SpfWalkResult(a.lookupCount() + b.lookupCount(), a.usesPtrMechanism() || b.usesPtrMechanism());
-        }
-    }
-
-    /**
-     * Counts every RFC 7208 4.6.4 "lookup" mechanism (include/a/mx/ptr/exists/redirect - ip4/ip6/
-     * all/exp don't count) across the full recursive SPF evaluation chain, following include:/
-     * redirect= into the referenced domain's own SPF record and continuing the count there - the
-     * single most common real-world SPF misconfiguration this product had no check for at all:
-     * RFC 7208 mandates a hard PermError once the total exceeds 10, silently breaking SPF
-     * validation for every mail server that enforces the limit (most modern ones do), even though
-     * the top-level record "looks" fine to a human reading just it in isolation. A circular or
-     * too-deep chain (visited-set/depth guard) stops counting further rather than looping forever -
-     * already broken in a different way at that point, not this check's job to diagnose. Also
-     * tracks ptr-mechanism usage anywhere in the chain along the way, since the walk already visits
-     * every term - DNS_SPF_PTR_MECHANISM_DEPRECATED's own input.
-     */
-    private SpfWalkResult walkSpf(String domain, java.util.Set<String> visited, int depth) {
-        if (depth >= MAX_SPF_RECURSION_DEPTH || !visited.add(domain.toLowerCase(java.util.Locale.ROOT))) {
-            return new SpfWalkResult(0, false);
-        }
-        return queryTxt(domain).stream()
-                .filter(t -> t.toLowerCase(java.util.Locale.ROOT).startsWith("v=spf1"))
-                .findFirst()
-                .map(record -> walkMechanisms(record, visited, depth))
-                .orElse(new SpfWalkResult(0, false));
-    }
-
-    private SpfWalkResult walkMechanisms(String spfRecord, java.util.Set<String> visited, int depth) {
-        SpfWalkResult result = new SpfWalkResult(0, false);
-        for (String term : spfRecord.split("\\s+")) {
-            String lower = term.toLowerCase(java.util.Locale.ROOT);
-            if (lower.startsWith("include:")) {
-                result = SpfWalkResult.combine(result, SpfWalkResult.combine(
-                        new SpfWalkResult(1, false), walkSpf(term.substring("include:".length()), visited, depth + 1)));
-            } else if (lower.startsWith("redirect=")) {
-                result = SpfWalkResult.combine(result, SpfWalkResult.combine(
-                        new SpfWalkResult(1, false),
-                        walkSpf(term.substring("redirect=".length()), visited, depth + 1)));
-            } else if (lower.equals("a") || lower.startsWith("a:") || lower.startsWith("a/")) {
-                result = SpfWalkResult.combine(result, new SpfWalkResult(1, false));
-            } else if (lower.equals("mx") || lower.startsWith("mx:") || lower.startsWith("mx/")) {
-                result = SpfWalkResult.combine(result, new SpfWalkResult(1, false));
-            } else if (lower.equals("ptr") || lower.startsWith("ptr:")) {
-                result = SpfWalkResult.combine(result, new SpfWalkResult(1, true));
-            } else if (lower.startsWith("exists:")) {
-                result = SpfWalkResult.combine(result, new SpfWalkResult(1, false));
-            }
-        }
-        return result;
-    }
-
-    private static final Pattern SPF_INCLUDE_PATTERN = Pattern.compile("include:([^\\s]+)", Pattern.CASE_INSENSITIVE);
-
-    /**
-     * Top-level {@code include:} mechanisms (nested includes-of-includes aren't followed - same
-     * best-effort scope this file's DKIM selector probing already accepts) whose referenced
-     * domain has no SPF TXT record of its own at all. The same takeover shape as a dangling MX
-     * or CNAME: an SPF include only works because the referenced domain publishes SPF for it to
-     * inherit - if nobody's there to answer, whoever registers that domain (if it's not even
-     * registered at all) can add their own permissive SPF record and become an authorized
-     * sender for this domain's mail.
-     */
-    private List<String> findDanglingSpfIncludes(List<String> txtRecords) {
-        List<String> dangling = new ArrayList<>();
-        for (String record : txtRecords) {
-            if (!record.toLowerCase().startsWith("v=spf1")) {
-                continue;
-            }
-            Matcher matcher = SPF_INCLUDE_PATTERN.matcher(record);
-            while (matcher.find()) {
-                String includeDomain = matcher.group(1);
-                boolean hasSpf =
-                        queryTxt(includeDomain).stream().anyMatch(t -> t.toLowerCase().startsWith("v=spf1"));
-                if (!hasSpf && !dangling.contains(includeDomain)) {
-                    dangling.add(includeDomain);
-                }
-            }
-        }
-        return dangling;
-    }
 
     /** One SOA record's serial/refresh/retry, in seconds for the latter two - null if the apex has no SOA (shouldn't normally happen for a zone that answered the earlier NS canary, but DNS is DNS). See DnsPostureParser for how each is interpreted. */
     private record SoaTiming(long serial, long refreshSeconds, long retrySeconds) {}
@@ -211,9 +135,17 @@ public class DnsRecordFetcher {
      */
     private List<String> findDanglingMxHosts(String hostname) {
         List<String> dangling = new ArrayList<>();
+        int examined = 0;
         for (Record record : queryRecords(hostname, Type.MX)) {
             if (!(record instanceof MXRecord mx)) {
                 continue;
+            }
+            // Same unbounded-fan-out shape as the SPF include walk (see SpfWalker): the scanned
+            // domain chooses how many MX records it publishes, a TCP answer has room for
+            // thousands, and each one costs two lookups of a name whose nameservers it also
+            // controls. No real domain has anywhere near this many.
+            if (++examined > MAX_MX_HOSTS_EXAMINED) {
+                break;
             }
             String target = mx.getTarget().toString(true);
             boolean resolves = !queryRecords(target, Type.A).isEmpty() || !queryRecords(target, Type.AAAA).isEmpty();
@@ -244,11 +176,22 @@ public class DnsRecordFetcher {
      * policy," which SafeHttpGet.get() already does for free here (a 3xx with nowhere left to go
      * throws, caught below and treated the same as any other failed fetch), so this is both the
      * security fix and the spec-correct behavior in one change.
+     *
+     * <p>A second security review found the fetch itself could be held open forever. It asked
+     * for the body with {@code BodyHandlers.discarding()}, which returns only once the whole
+     * body has arrived, and the request timeout stops at response headers - so the owner of any
+     * tracked domain (DNS_POSTURE runs for competitor and watchlist domains too, which nobody
+     * had to authorize) could serve this one well-known URL with headers and a body that never
+     * ends, and the job thread - this runs directly on it - never came back. That was the
+     * cheapest way found to hang a worker. Presence of the policy is answered by the status
+     * line, so the body is now requested as a stream and closed unread, under a total deadline.
      */
     private boolean fetchesOk(String url) {
         try {
-            HttpResponse<Void> response = SafeHttpGet.get(
-                    httpClient, url, Duration.ofSeconds(6), ScanUserAgent.VALUE, HttpResponse.BodyHandlers.discarding(), 0);
+            HttpResponse<InputStream> response = SafeHttpGet.get(
+                    httpClient, url, Duration.ofSeconds(6), MTA_STS_TOTAL_DEADLINE, ScanUserAgent.VALUE,
+                    HttpResponse.BodyHandlers.ofInputStream(), 0);
+            response.body().close();
             return response.statusCode() >= 200 && response.statusCode() < 300;
         } catch (Exception e) {
             return false;

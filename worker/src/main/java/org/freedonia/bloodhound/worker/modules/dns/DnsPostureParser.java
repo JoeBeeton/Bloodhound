@@ -63,11 +63,18 @@ public final class DnsPostureParser {
             // includes adds up fast), and one a human reading just the top-level record would
             // never notice without actually counting through every nested include.
             if (records.spfLookupCount() != null && records.spfLookupCount() > SPF_MAX_LOOKUPS) {
-                findings.add(finding(
-                        "DNS_SPF_LOOKUP_LIMIT_EXCEEDED",
-                        Severity.HIGH,
-                        hostname,
-                        Map.of("lookupCount", records.spfLookupCount(), "limit", SPF_MAX_LOOKUPS)));
+                // The walk that produces this count stops at a budget on a pathologically large
+                // include tree (see SpfWalker). The count is then a floor, and the evidence says
+                // so rather than presenting it as the exact figure - the finding itself is no
+                // less true: a walk that ran out of budget has by construction already counted
+                // several times the limit.
+                Map<String, Object> evidence = records.spfLookupCountIsLowerBound()
+                        ? Map.of(
+                                "lookupCount", records.spfLookupCount(),
+                                "limit", SPF_MAX_LOOKUPS,
+                                "lookupCountIsLowerBound", true)
+                        : Map.of("lookupCount", records.spfLookupCount(), "limit", SPF_MAX_LOOKUPS);
+                findings.add(finding("DNS_SPF_LOOKUP_LIMIT_EXCEEDED", Severity.HIGH, hostname, evidence));
             }
             if (records.spfUsesPtrMechanism()) {
                 // RFC 7208 5.5: "SHOULD NOT be used" - slow (a full reverse-then-forward DNS

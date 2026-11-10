@@ -1,5 +1,7 @@
 package org.freedonia.bloodhound.worker.modules.tls;
 
+import org.freedonia.bloodhound.common.net.SafeHttpGet;
+import org.freedonia.bloodhound.common.net.IoDeadline;
 import java.io.IOException;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -55,6 +57,20 @@ public class TlsFetcher {
     private static final int PORT = 443;
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int SOCKET_TIMEOUT_MS = 5000;
+
+    /**
+     * Total time one TLS handshake may take. {@link #SOCKET_TIMEOUT_MS} is a per-read timeout
+     * that restarts with every byte received, so a server that dribbles its handshake records a
+     * byte at a time never trips it (see {@link IoDeadline}) - and HostFanOut's per-host cancel
+     * cannot help, because interrupting a thread blocked in a classic socket read does nothing.
+     * Each such host left one fan-out thread and one socket stuck for as long as it cared to keep
+     * the connection open. A real handshake completes in well under a second; 20s is far outside
+     * anything legitimate and inside TLS_ANALYSIS's 45s per-host budget.
+     */
+    private static final Duration HANDSHAKE_DEADLINE = Duration.ofSeconds(20);
+
+    /** Connect + headers + body for the HSTS header fetch. */
+    private static final Duration HSTS_FETCH_DEADLINE = Duration.ofSeconds(20);
     private static final Logger log = LoggerFactory.getLogger(TlsFetcher.class);
 
     private final WeakCipherProbe weakCipherProbe = new WeakCipherProbe();
@@ -168,7 +184,8 @@ public class TlsFetcher {
         try {
             SSLContext ctx = SSLContext.getInstance("TLS");
             ctx.init(null, new TrustManager[] {PERMISSIVE_TRUST_MANAGER}, new SecureRandom());
-            try (SSLSocket socket = openSocket(ctx, hostname)) {
+            try (SSLSocket socket = openSocket(ctx, hostname);
+                    IoDeadline.Guard handshakeDeadline = IoDeadline.closeAfter(socket, HANDSHAKE_DEADLINE)) {
                 socket.startHandshake();
                 SSLSession session = socket.getSession();
                 X509Certificate leaf = (X509Certificate) session.getPeerCertificates()[0];
@@ -203,7 +220,8 @@ public class TlsFetcher {
         try {
             SSLContext ctx = SSLContext.getInstance("TLS");
             ctx.init(null, null, null);
-            try (SSLSocket socket = openSocket(ctx, hostname)) {
+            try (SSLSocket socket = openSocket(ctx, hostname);
+                    IoDeadline.Guard handshakeDeadline = IoDeadline.closeAfter(socket, HANDSHAKE_DEADLINE)) {
                 socket.startHandshake();
                 return true;
             }
@@ -238,7 +256,8 @@ public class TlsFetcher {
         try {
             SSLContext ctx = SSLContext.getInstance(protocol);
             ctx.init(null, new TrustManager[] {PERMISSIVE_TRUST_MANAGER}, new SecureRandom());
-            try (SSLSocket socket = openSocket(ctx, hostname)) {
+            try (SSLSocket socket = openSocket(ctx, hostname);
+                    IoDeadline.Guard handshakeDeadline = IoDeadline.closeAfter(socket, HANDSHAKE_DEADLINE)) {
                 try {
                     socket.setEnabledProtocols(new String[] {protocol});
                 } catch (IllegalArgumentException unavailable) {
@@ -301,7 +320,10 @@ public class TlsFetcher {
                     .header("User-Agent", ScanUserAgent.VALUE)
                     .GET()
                     .build();
-            HttpResponse<Void> response = client.send(request, HttpResponse.BodyHandlers.discarding());
+            // Total deadline (connect + headers + body), not just the 8s headers timeout above:
+            // discarding() still waits for the entire body, see SafeHttpGet#send.
+            HttpResponse<Void> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.discarding(), HSTS_FETCH_DEADLINE);
             return new HstsResult(true, response.headers().firstValue("strict-transport-security").orElse(null));
         } catch (Exception e) {
             return new HstsResult(false, null);

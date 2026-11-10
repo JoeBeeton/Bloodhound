@@ -137,19 +137,39 @@ public class NucleiFetcher {
      */
     private static final Duration REACHABILITY_TIMEOUT = Duration.ofSeconds(6);
 
+    /**
+     * The whole reachability probe for one scheme, all redirect hops included (see
+     * SafeHttpGet#send). The probe runs directly on the job thread, and it used to request the
+     * page with {@code BodyHandlers.discarding()}, which only returns once the ENTIRE body has
+     * been received and thrown away - with REACHABILITY_TIMEOUT covering the wait for headers
+     * and nothing covering the body. A host that answered with headers and then a body that
+     * never ended held this "few-second" probe, and with it the job, indefinitely: the opposite
+     * of what the probe was added for. It now asks for the body as a stream and closes it
+     * unread (see requireReachable): response headers are all "is anything there" needs, so a
+     * large or slow page cannot make a live host look dead either.
+     */
+    private static final Duration REACHABILITY_TOTAL_DEADLINE = Duration.ofSeconds(20);
+
     private final HttpClient reachabilityClient = HttpClient.newBuilder()
             .connectTimeout(REACHABILITY_TIMEOUT)
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
+    /** Returns once response headers for the final hop have arrived; the body is never read. Throws if nothing answers. */
+    private void probeReachable(String url) throws IOException, InterruptedException {
+        SafeHttpGet.get(
+                        reachabilityClient, url, REACHABILITY_TIMEOUT, REACHABILITY_TOTAL_DEADLINE,
+                        ScanUserAgent.VALUE, HttpResponse.BodyHandlers.ofInputStream(), 5)
+                .body()
+                .close();
+    }
+
     private void requireReachable(String hostname) throws ScanModuleException {
         try {
-            SafeHttpGet.get(reachabilityClient, "https://" + hostname + "/", REACHABILITY_TIMEOUT,
-                    ScanUserAgent.VALUE, HttpResponse.BodyHandlers.discarding(), 5);
+            probeReachable("https://" + hostname + "/");
         } catch (Exception httpsFailure) {
             try {
-                SafeHttpGet.get(reachabilityClient, "http://" + hostname + "/", REACHABILITY_TIMEOUT,
-                        ScanUserAgent.VALUE, HttpResponse.BodyHandlers.discarding(), 5);
+                probeReachable("http://" + hostname + "/");
             } catch (Exception httpFailure) {
                 throw new HostUnreachableException(hostname + " is unreachable over HTTPS or HTTP - skipping the "
                         + "nuclei scan rather than spending its full timeout budget probing a dead host", httpFailure);

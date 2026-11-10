@@ -86,6 +86,15 @@ public class TyposquatScreenshotter {
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(15);
 
     /**
+     * Connect + headers + the PNG body - see SafeHttpGet#send. {@link #REQUEST_TIMEOUT} covers
+     * the part where browserless loads the page and renders (it only sends headers once the
+     * screenshot exists); this adds a bound on then receiving it. The sidecar is trusted, but a
+     * hung Chromium that stops part-way through a response is a realistic failure, and the read
+     * of its body previously had no time limit.
+     */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(30);
+
+    /**
      * A security review found doCapture used BodyHandlers.ofByteArray(), buffering the entire
      * screenshot response into memory with no size limit - the same issue already fixed elsewhere
      * in the worker module via SafeHttpGet, just on the binary-response side (readCappedBytes)
@@ -206,7 +215,7 @@ public class TyposquatScreenshotter {
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(requestBody(pageUrl), StandardCharsets.UTF_8))
                 .build();
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         if (response.statusCode() != 200) {
             response.body().close();
             log.debug(

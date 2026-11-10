@@ -20,6 +20,50 @@ bloodhound:
     # raise it only alongside making dispatch genuinely concurrent.
     capacity: ${WORKER_CAPACITY:1}
     heartbeat-interval-ms: ${WORKER_HEARTBEAT_INTERVAL_MS:90000}
+    # How long one job may run before the worker abandons it: stops heartbeating, interrupts
+    # the job, reports it FAILED ("job deadline exceeded ..."), and - if the job's thread still
+    # has not stopped after `grace` - exits the process so Docker restarts a clean worker. See
+    # JobPollingLoop's javadoc for the full sequence and why it exists (one hostile scanned host
+    # could otherwise hang a worker for good behind a heartbeat that never stopped).
+    #
+    # Figures set from 30 days of production scan_job_attempts durations (seconds; n, p50, p99,
+    # max), each chosen to sit well above the observed max AND above the module's own internal
+    # time budget, because the main risk of this mechanism is failing a legitimately long scan:
+    #
+    #   module              n    p50  p99   max  | internal budget             | deadline
+    #   NUCLEI_SCAN         814   12  824  1205  | 20 min hard kill (+ probe)  | 30m
+    #   ZAP_ACTIVE_SCAN     780   51  722   723  | 12 min + 2 min alerts fetch | 25m
+    #   PORT_SCAN_DEEP      450  180  361   589  | naabu 5 min per family      | 45m
+    #   TYPOSQUAT_MONITOR   279   37  300   408  | per-candidate timeouts only | 25m
+    #   EXPOSURE_CHECKS     818   93  158   431  | per-probe timeouts only     | 25m
+    #   SUBDOMAIN_ENUM      287   46  177   302  | 75s per CLI source          | 20m
+    #   BUCKET_BRUTE_FORCE   38   42   67    67  | 10 min overall              | 20m
+    #   everything else: max 327 (CT_CHECK), 324 (PORT_SCAN_LIGHT), 308       | 15m (default)
+    #   (HTTP_HEADERS), 304 (DOCUMENT_METADATA), 106 (TLS_ANALYSIS), <50 rest |
+    #
+    # Two rules when changing any of these (JobDeadlines' javadoc has the reasoning):
+    #   1. A module's deadline must stay longer than that module's own internal budget.
+    #   2. central-server's bloodhound.jobqueue.max-run-minutes (JOBQUEUE_MAX_RUN_MINUTES,
+    #      default 60) must stay longer than the LARGEST value here plus `grace`, with margin:
+    #      it is the server-side backstop that reaps a job regardless of heartbeats, and it must
+    #      never fire on a job a healthy worker is still legitimately running. The shipped
+    #      defaults are checked against each other by JobDeadlineDefaultsTest; an override that
+    #      breaks the rule makes central-server log a warning on every claim.
+    #
+    # The WORKER_JOB_DEADLINE_* variables are not passed through by docker-compose.yml's worker
+    # environment block today - overriding one in a deployment means adding it there first.
+    job-deadline:
+      default-deadline: ${WORKER_JOB_DEADLINE_DEFAULT:15m}
+      grace: ${WORKER_JOB_DEADLINE_GRACE:30s}
+      report-timeout: ${WORKER_JOB_DEADLINE_REPORT_TIMEOUT:45s}
+      per-module:
+        NUCLEI_SCAN: ${WORKER_JOB_DEADLINE_NUCLEI_SCAN:30m}
+        ZAP_ACTIVE_SCAN: ${WORKER_JOB_DEADLINE_ZAP_ACTIVE_SCAN:25m}
+        PORT_SCAN_DEEP: ${WORKER_JOB_DEADLINE_PORT_SCAN_DEEP:45m}
+        TYPOSQUAT_MONITOR: ${WORKER_JOB_DEADLINE_TYPOSQUAT_MONITOR:25m}
+        EXPOSURE_CHECKS: ${WORKER_JOB_DEADLINE_EXPOSURE_CHECKS:25m}
+        SUBDOMAIN_ENUM: ${WORKER_JOB_DEADLINE_SUBDOMAIN_ENUM:20m}
+        BUCKET_BRUTE_FORCE: ${WORKER_JOB_DEADLINE_BUCKET_BRUTE_FORCE:20m}
     hibp-api-key: ${HIBP_API_KEY:}
     zap:
       base-url: ${ZAP_BASE_URL:http://zap:8080}

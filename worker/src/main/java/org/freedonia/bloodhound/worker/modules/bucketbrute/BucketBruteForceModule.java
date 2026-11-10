@@ -275,7 +275,12 @@ public class BucketBruteForceModule implements ScanModule {
                     .header("x-ms-version", "2020-04-08")
                     .GET()
                     .build();
-            HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+            // PER_CHECK_BUDGET as the total deadline (connect + headers + body): REQUEST_TIMEOUT
+            // on the request only bounds the wait for headers, see SafeHttpGet#send. It is the
+            // same figure runChecks waits per check, so a check is now over when its budget is,
+            // rather than abandoned with its thread still reading.
+            HttpResponse<InputStream> response =
+                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), PER_CHECK_BUDGET);
             return new CappedResponse(response.statusCode(), SafeHttpGet.readCappedUtf8(response.body(), BODY_CHAR_CAP));
         } catch (Exception e) {
             return null;

@@ -1,5 +1,7 @@
 package org.freedonia.bloodhound.worker.modules.tls;
 
+import org.freedonia.bloodhound.common.net.SafeHttpGet;
+import java.io.InputStream;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.net.URI;
@@ -28,6 +30,18 @@ class HstsPreloadClient {
     private static final String BASE_URL = "https://hstspreload.org/api/v2/status?domain=";
     private static final Duration TIMEOUT = Duration.ofSeconds(8);
 
+    /** Connect + headers + body, see {@link SafeHttpGet#send} - {@link #TIMEOUT} alone only bounds the wait for headers. */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(15);
+
+    /**
+     * The real response is a ~100-byte JSON object (see the class javadoc). This used
+     * {@code BodyHandlers.ofString()}, which buffers whatever arrives with no limit in size or
+     * (until the total deadline above) time - hstspreload.org is a fixed third party rather than
+     * the scanned target, but that is no reason for it to be the one fetch here able to exhaust
+     * the heap.
+     */
+    private static final int MAX_RESPONSE_BYTES = 100_000;
+
     private final HttpClient client =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
     private final ObjectMapper mapper = new ObjectMapper();
@@ -38,11 +52,13 @@ class HstsPreloadClient {
                 .header("User-Agent", ScanUserAgent.VALUE)
                 .GET()
                 .build();
-        HttpResponse<String> response = client.send(request, HttpResponse.BodyHandlers.ofString());
+        HttpResponse<InputStream> response =
+                SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         if (response.statusCode() != 200) {
+            response.body().close();
             throw new RuntimeException("hstspreload.org returned HTTP " + response.statusCode());
         }
-        return response.body();
+        return SafeHttpGet.readCappedUtf8(response.body(), MAX_RESPONSE_BYTES);
     }
 
     /** Pure - no network calls. Returns null (not "unknown") on any parse failure, same as a fetch failure. */

@@ -49,9 +49,20 @@ public final class SecretPatternScanner {
             new NamedPattern("GitHub Token", Pattern.compile("gh[pousr]_[A-Za-z0-9]{36,}")),
             new NamedPattern("Stripe API Key", Pattern.compile("(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}")),
             new NamedPattern("Google API Key", Pattern.compile("AIza[0-9A-Za-z\\-_]{35}")),
+            // The scheme is bounded ({0,20}) where it used to be unbounded (*). A security review
+            // measured the unbounded form at 27 seconds on 64 KB of the letter "a", growing with
+            // the square of the length: every position in a long run of scheme characters starts
+            // an attempt that runs to the end of the run looking for "://" and fails. Bodies up
+            // to 1 MB reach this scanner, and regex matching cannot be interrupted, so that was
+            // minutes of unstoppable CPU chosen by whoever serves the file. With the bound each
+            // attempt gives up after 21 characters. Every real scheme fits with room to spare
+            // (the longest in common use with embedded credentials, "mongodb+srv", is 11); a
+            // credential URL preceded by a longer run of scheme characters is still found, the
+            // match just begins up to 21 characters before the "://" instead of at the run's
+            // first letter.
             new NamedPattern(
                     "Credential-Embedded URL",
-                    Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]*://[^\\s:/@'\"]+:[^\\s:/@'\"]+@[^\\s'\"]+")),
+                    Pattern.compile("[a-zA-Z][a-zA-Z0-9+.-]{0,20}://[^\\s:/@'\"]+:[^\\s:/@'\"]+@[^\\s'\"]+")),
             new NamedPattern(
                     "Generic High-Entropy Secret Assignment",
                     Pattern.compile(

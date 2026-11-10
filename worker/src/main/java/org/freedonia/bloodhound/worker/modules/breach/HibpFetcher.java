@@ -31,6 +31,9 @@ class HibpFetcher {
     private static final String USER_AGENT = ScanUserAgent.VALUE;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
 
+    /** Connect + headers + body - {@link #TIMEOUT} only bounds the wait for headers, see SafeHttpGet#send. */
+    private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(30);
+
     /**
      * A security review found both calls below used BodyHandlers.ofString(), buffering the ENTIRE
      * response into memory before this class ever sees it - the same issue already fixed
@@ -57,7 +60,7 @@ class HibpFetcher {
                 .header("hibp-api-key", apiKey)
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         return new RawResponse(response.statusCode(), SafeHttpGet.readCappedUtf8(response.body(), MAX_RESPONSE_BYTES));
     }
 
@@ -68,7 +71,7 @@ class HibpFetcher {
                 .header("User-Agent", USER_AGENT)
                 .GET()
                 .build();
-        HttpResponse<InputStream> response = client.send(request, HttpResponse.BodyHandlers.ofInputStream());
+        HttpResponse<InputStream> response = SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), TOTAL_DEADLINE);
         return new RawResponse(response.statusCode(), SafeHttpGet.readCappedUtf8(response.body(), MAX_RESPONSE_BYTES));
     }
 

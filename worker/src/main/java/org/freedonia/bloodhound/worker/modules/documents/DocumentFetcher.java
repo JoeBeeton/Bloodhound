@@ -23,6 +23,16 @@ public class DocumentFetcher {
     private static final Logger log = LoggerFactory.getLogger(DocumentFetcher.class);
 
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
+
+    /**
+     * Total time (redirects + headers + body, see SafeHttpGet#send - {@link #REQUEST_TIMEOUT}
+     * stops at headers) for the homepage fetch, and separately for one document download. The
+     * document figure is the larger because a real document can be up to
+     * {@link #MAX_DOCUMENT_BYTES}; a download slower than that allows is skipped like any other
+     * failed document (see {@link #fetchDocument}), not a failed scan.
+     */
+    private static final Duration HOMEPAGE_TOTAL_DEADLINE = Duration.ofSeconds(20);
+    private static final Duration DOCUMENT_TOTAL_DEADLINE = Duration.ofSeconds(45);
     private static final int MAX_REDIRECTS = 5;
     private static final String USER_AGENT = ScanUserAgent.VALUE;
 
@@ -60,7 +70,8 @@ public class DocumentFetcher {
         HostnameRateLimiter.shared().acquire(java.net.URI.create(documentUrl).getHost());
         try {
             SafeHttpGet.RedirectChainResult<InputStream> result = SafeHttpGet.getWithRedirectChainHeaders(
-                    client, documentUrl, REQUEST_TIMEOUT, USER_AGENT, HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS);
+                    client, documentUrl, REQUEST_TIMEOUT, DOCUMENT_TOTAL_DEADLINE, USER_AGENT,
+                    HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS);
             HttpResponse<InputStream> response = result.response();
             if (response.statusCode() != 200) {
                 return null;
@@ -89,7 +100,9 @@ public class DocumentFetcher {
     // binary downloads via readNBytes; this closes the same gap for the homepage HTML fetch.
     private String getString(String url) throws Exception {
         InputStream body =
-                SafeHttpGet.get(client, url, REQUEST_TIMEOUT, USER_AGENT, HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS)
+                SafeHttpGet.get(
+                                client, url, REQUEST_TIMEOUT, HOMEPAGE_TOTAL_DEADLINE, USER_AGENT,
+                                HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS)
                         .body();
         return SafeHttpGet.readCappedUtf8(body, HOMEPAGE_BODY_CHAR_CAP);
     }
