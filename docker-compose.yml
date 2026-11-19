@@ -70,14 +70,35 @@ networks:
     internal: true
   idp_net:
 
+# Container hardening, applied service by service below (2026-11-18 review). What a live check of
+# prod found: every service ran with Docker's default capability set and none set
+# no-new-privileges. Our own JVM services already run as non-root with zero *effective*
+# capabilities, but the worker image still ships setuid-root binaries (su, mount, passwd, ...), so
+# code execution inside a container was one setuid exec away from root with Docker's default
+# bounding set. The pattern, per service:
+#   cap_drop: [ALL]            - nothing in a non-root JVM needs a capability; root-started
+#                                third-party images get back only the specific ones they use.
+#   no-new-privileges:true     - setuid/setcap binaries can no longer raise privileges.
+#   read_only + tmpfs /tmp     - our own images only: the root filesystem can't be modified, so a
+#                                compromise can't plant binaries or tamper with the app jar.
+#                                Everything these apps (and the worker's CLI tools, whose HOME
+#                                is /tmp) write goes to /tmp. Docker mounts tmpfs noexec/nosuid.
+#   limits.pids                - fork/thread-bomb ceiling, set well above each service's observed
+#                                peak thread count (pids.peak in its cgroup).
+# Not applied to gluetun: it is the VPN kill switch, needs NET_ADMIN by design, and any change to
+# it must go through its own post-deploy firewall checks (see docker-compose.prod.yml).
+
 services:
-  # Deliberately no deploy.resources.limits here, unlike every service below - see central-
-  # server's own comment for why the others got one. postgres never processes untrusted external
-  # scan-target content (the actual threat model this fix addresses), and an OOM-killed database
-  # is a correctness/availability risk the other services' OOM-kills aren't (a killed worker just
-  # loses one in-flight scan; a killed postgres mid-write is a much worse failure mode) - capping
-  # it isn't obviously the right tradeoff without real production capacity planning this dev/demo
-  # stack doesn't have the data for.
+  # Memory ceiling added 2026-11-18. It was previously left unbounded on purpose - an OOM-killed
+  # database is worse than an OOM-killed worker - but unbounded also meant zap (then allowed 12G
+  # on a 7.7G host) could push the whole host into the kernel OOM killer, which picks its own
+  # victim. 2G is ~10x observed usage (~190MB with the default 128MB shared_buffers), so it
+  # bounds a runaway without being a realistic OOM risk for this workload.
+  #
+  # Capabilities: the official image's entrypoint starts as root, chowns the data directory and
+  # drops to the postgres user with gosu - CHOWN/DAC_OVERRIDE/FOWNER/SETUID/SETGID are exactly
+  # that; everything else in Docker's default set is dropped. Not read_only: the image writes
+  # its socket and pid file outside the data volume.
   postgres:
     image: postgres:16
     environment:
@@ -99,6 +120,22 @@ services:
     restart: unless-stopped
     networks:
       - db_net
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          pids: 256
+          cpus: "1.0"
 
   central-server:
     build:
@@ -181,7 +218,16 @@ services:
       resources:
         limits:
           memory: 1G
+          pids: 256
           cpus: "1.0"
+    # See the hardening note at the top of services:.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
 
   # Outbound-only mail relay for invite/password-reset email (notification.EmailSender) - sends
   # direct-to-recipient-MX itself rather than through a third-party ESP. app_net only, no `ports:`
@@ -215,7 +261,26 @@ services:
       resources:
         limits:
           memory: 256M
+          pids: 256
           cpus: "0.25"
+    # Runs supervisord/postfix master as root, which then drop to the postfix/opendkim users and
+    # chroot their daemons - hence SETUID/SETGID/SYS_CHROOT plus the file-ownership caps for its
+    # spool setup, NET_BIND_SERVICE for 587, KILL for supervisord to signal children running as
+    # other users. Dropped from Docker's default set: NET_RAW, MKNOD, AUDIT_WRITE, SETFCAP,
+    # SETPCAP, FSETID. Not read_only: it writes spool/queue/log files throughout its filesystem.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETUID
+      - SETGID
+      - SYS_CHROOT
+      - NET_BIND_SERVICE
+      - KILL
+    security_opt:
+      - no-new-privileges:true
 
   # worker-1/2/3: three explicitly-named instances rather than deploy.replicas: 3 (which this
   # service used until 2026-10-30) - replicas share one anonymous identity, which can't support
@@ -273,7 +338,20 @@ services:
       resources:
         limits:
           memory: 2G
+          pids: 1024
           cpus: "1.5"
+    # See the hardening note at the top of services:. The worker is the service most exposed to
+    # hostile input (it parses responses from arbitrary scan targets and runs nuclei/katana/naabu/
+    # subfinder/zgrab2 against them), and its image is the one with setuid binaries. The CLI tools
+    # keep their config/cache under HOME=/tmp (see worker/Dockerfile), so tmpfs /tmp is all they
+    # need. limits.pids counts threads: observed peak ~80 per worker, nuclei runs with -c 25.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m
     networks:
       - app_net
       - scan_net
@@ -320,7 +398,7 @@ services:
   zap:
     image: zaproxy/zap-stable
     command: >
-      zap.sh -daemon -host 0.0.0.0 -port 8080
+      zap.sh -Xmx2560m -daemon -host 0.0.0.0 -port 8080
       -config api.disablekey=false
       -config api.key=${ZAP_API_KEY}
       -config api.addrs.addr.name=.*
@@ -337,17 +415,25 @@ services:
     # a manual `docker compose up`.
     restart: unless-stopped
     # See central-server's own comment for the general finding this fixes. zap is the most
-    # memory-hungry service in this whole stack by a wide margin (a live `docker stats` check
-    # found it already at ~7.7GB after 42h uptime and multiple active scans, vs. low hundreds of
-    # MB for every other service) - a pre-built third-party image, so no Dockerfile-level -Xmx
-    # tuning available here. 12G is a real ceiling well above that observed baseline, not a tight
-    # one - bounding runaway growth while avoiding OOM-killing a real active scan mid-run, which
-    # would be a worse outcome than the unbounded status quo for this specific service.
+    # memory-hungry service in this stack (a live `docker stats` check once found it at ~7.7GB
+    # after 42h uptime and multiple active scans). The ceiling used to be 12G, which on the 7.7G
+    # prod host was no ceiling at all: a runaway zap would hit the kernel OOM killer first, and
+    # that picks its own victim (postgres, central-server, ...). zap.sh sizes its heap at 25% of
+    # *host* RAM when not told otherwise (-Xmx1937m on prod), so the heap is now pinned with
+    # -Xmx2560m in command: above, and the 4G limit leaves ~1.5G for metaspace, threads and
+    # native buffers. If zap is OOM-killed mid-scan, restart: brings it back and the job retries.
     deploy:
       resources:
         limits:
-          memory: 12G
+          memory: 4G
+          pids: 1024
           cpus: "2.0"
+    # See the hardening note at the top of services:. Runs as its own non-root zap user, so it
+    # needs no capabilities. Not read_only: ZAP writes its session/home under /home/zap.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   # Headless-Chromium screenshot service (browserless/chromium, MIT) for
   # TYPOSQUAT_MONITOR's visual-similarity check - internal network only, no
@@ -389,7 +475,15 @@ services:
       resources:
         limits:
           memory: 1G
+          pids: 2048
           cpus: "1.0"
+    # See the hardening note at the top of services:. Runs as non-root (uid 999) and Chromium is
+    # launched with --no-sandbox/--disable-setuid-sandbox (confirmed on prod), so no capability or
+    # setuid helper is involved. limits.pids: Chromium is thread-heavy - observed peak 396.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
 
   # Deliberately-vulnerable practice target (github.com/juice-shop/juice-shop)
   # for exercising Tier 2 active scanning safely - never point ZAP_ACTIVE_SCAN
@@ -490,7 +584,16 @@ services:
       resources:
         limits:
           memory: 512M
+          pids: 256
           cpus: "0.5"
+    # See the hardening note at the top of services:.
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=128m
 
 volumes:
   pgdata:
