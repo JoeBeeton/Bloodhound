@@ -33,14 +33,15 @@ services:
   # specifically so all three can share this one namespace without colliding on the actuator
   # health port - that's the only thing that previously forced replicas down to 1 here.
   #
-  # cap_add: NET_ADMIN - a real gap found live 2026-10-30: sharing gluetun's network NAMESPACE
-  # does not share its CAPABILITIES. Confirmed concretely: with this missing, TCP connections to
-  # *anything* on the shared subnets failed outright ("Network is unreachable", instant, not a
-  # timeout) even to the bridge gateway itself, while ICMP and `ip route get` both succeeded fine
-  # - the multi-table policy routing gluetun's entrypoint sets up (`ip rule`, see its own
-  # comment) apparently needs the connecting process to hold NET_ADMIN to actually use those
-  # non-default tables for a new TCP socket, not just to configure them. Without this, the whole
-  # shared-namespace design is silently broken for exactly the kind of traffic it exists to carry.
+  # No NET_ADMIN (removed 2026-11-18). These services used to cap_add it, from a 2026-10-30
+  # theory that a process needed it to use gluetun's policy-routing tables. A live check showed
+  # it was never in effect: every one of these processes runs as a non-root user, so the kernel
+  # clears effective capabilities at exec - /proc/1/status read CapEff: 0000000000000000 in
+  # worker, zap and screenshotter while their TCP traffic through the namespace worked. Holding
+  # it in the bounding set only gave a setuid escalation something to land on (a root process in
+  # this namespace with NET_ADMIN could rewrite gluetun's kill-switch rules). The base file's
+  # cap_drop: [ALL] + no-new-privileges now applies here too. Routing and the firewall are
+  # gluetun's own job; it keeps NET_ADMIN.
   #
   # CENTRAL_SERVER_URL: the workers no longer reach central-server directly. gluetun (whose
   # namespace they share) has no interface on app_net any more - see the worker-gateway and
@@ -56,8 +57,6 @@ services:
   worker-1: &worker-vpn-override
     networks: !override []
     network_mode: "service:gluetun"
-    cap_add:
-      - NET_ADMIN
     depends_on:
       gluetun:
         condition: service_started
@@ -78,8 +77,6 @@ services:
   zap:
     networks: !override []
     network_mode: "service:gluetun"
-    cap_add:
-      - NET_ADMIN
     depends_on:
       gluetun:
         condition: service_started
@@ -87,8 +84,6 @@ services:
   screenshotter:
     networks: !override []
     network_mode: "service:gluetun"
-    cap_add:
-      - NET_ADMIN
     depends_on:
       gluetun:
         condition: service_started
@@ -108,10 +103,23 @@ services:
       - caddy_config:/config
     networks:
       - app_net
+    # Same least-privilege shape as worker-gateway below: only the capability the caddy binary
+    # carries as a file capability, for binding 80/443. read_only is fine - certificates and
+    # config state go to the caddy_data/caddy_config volumes, which stay writable.
+    cap_drop:
+      - ALL
+    cap_add:
+      - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m
     deploy:
       resources:
         limits:
           memory: 256M
+          pids: 256
           cpus: "0.5"
 
   # The one bridge from the VPN scan namespace to app_net - see worker-gateway.Caddyfile for what
