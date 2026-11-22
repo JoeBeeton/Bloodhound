@@ -3,8 +3,8 @@
 # to evaluate the build even though we only assemble central-server's jar here.
 # Pinned to an exact patch release: the previous floating ghcr.io/graalvm/jdk-community:21 tag had
 # silently stopped at 21.0.2 (Jan 2024) when GraalVM Community dropped JDK 21 updates.
-ARG JDK_IMAGE=eclipse-temurin:25.0.5_8-jdk-noble
-ARG JRE_IMAGE=eclipse-temurin:25.0.5_8-jre-noble
+ARG JDK_IMAGE=eclipse-temurin:25.0.5.1_2-jdk-noble
+ARG JRE_IMAGE=eclipse-temurin:25.0.5.1_2-jre-noble
 
 FROM ${JDK_IMAGE} AS build
 WORKDIR /project
@@ -28,9 +28,4 @@ COPY --from=build --chown=1000:1000 /project/central-server/build/libs/central-s
 # base image, and Docker honors a bare UID:GID for USER without any /etc/passwd entry existing.
 USER 1000:1000
 EXPOSE 8080
-# Java4Shell (CVE-2026-114938, OpenJDK advisory 2026-11-17): out-of-bounds write in HotSpot's
-# AVX-512 VBMI Base64-decode intrinsic, reachable by decoding attacker-supplied Base64. Every
-# Temurin build up to 25.0.5+8 is affected and no fixed 25.x image exists yet. Turning the
-# intrinsic off removes the vulnerable code path on any CPU (Base64 falls back to the plain Java
-# loop). Remove this flag once JDK_IMAGE/JRE_IMAGE above are on a fixed release.
-ENTRYPOINT ["java", "-XX:-UseBASE64Intrinsics", "-jar", "app.jar"]
+ENTRYPOINT ["java", "-jar", "app.jar"]
