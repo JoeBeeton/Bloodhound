@@ -3,6 +3,8 @@ package org.freedonia.bloodhound.server.compare.dto;
 import java.util.List;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.portfolio.Portfolio;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumReadiness;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumReadiness;
 import org.freedonia.bloodhound.server.scoring.dto.ScoreSnapshotSummary;
 import org.freedonia.bloodhound.server.target.Target;
 
@@ -16,15 +18,33 @@ import org.freedonia.bloodhound.server.target.Target;
  * the leaderboard's change column. {@code latest} is the most recent snapshot regardless of range
  * (null if never scored), for every "as of now" view. Earlier this sent every raw snapshot in
  * full, and the client derived both - several MB per selection change.
+ *
+ * <p>{@code postQuantumReadinessPercent}/{@code postQuantumCheckedHosts}: the same numbers as the
+ * target's post-quantum readiness view (see PostQuantumReadiness), over hosts checked in its
+ * window. The percentage is null when no host was assessed; both are null for a portfolio.
  */
 public record CompareSeries(
-        UUID targetId, String hostname, String targetType, List<TrendPoint> points, ScoreSnapshotSummary latest) {
+        UUID targetId,
+        String hostname,
+        String targetType,
+        List<TrendPoint> points,
+        ScoreSnapshotSummary latest,
+        Integer postQuantumReadinessPercent,
+        Integer postQuantumCheckedHosts) {
 
-    public static CompareSeries of(Target target, List<TrendPoint> points, ScoreSnapshotSummary latest) {
-        return new CompareSeries(target.id(), target.hostname(), target.targetType(), points, latest);
+    public static CompareSeries of(
+            Target target, List<TrendPoint> points, ScoreSnapshotSummary latest, PostQuantumReadiness.Counts postQuantum) {
+        return new CompareSeries(
+                target.id(),
+                target.hostname(),
+                target.targetType(),
+                points,
+                latest,
+                postQuantum.readinessPercent(),
+                postQuantum.total());
     }
 
     public static CompareSeries ofPortfolio(Portfolio portfolio, List<TrendPoint> points, ScoreSnapshotSummary latest) {
-        return new CompareSeries(portfolio.id(), portfolio.name(), "PORTFOLIO", points, latest);
+        return new CompareSeries(portfolio.id(), portfolio.name(), "PORTFOLIO", points, latest, null, null);
     }
 }

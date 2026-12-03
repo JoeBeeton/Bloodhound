@@ -186,4 +186,56 @@ describe("ComparePage URL-persisted selection", () => {
     expect(screen.getByRole("button", { name: "Fair comparison" })).toHaveAttribute("aria-pressed", "true");
     expect(capturedUrl).not.toContain("mode=");
   });
+
+  it("the leaderboard shows each target's post-quantum readiness side by side", async () => {
+    const latest = {
+      id: "s1",
+      scanRunId: "run-1",
+      computedAt: "2026-01-01T00:00:00Z",
+      overallScore: 80,
+      grade: "B",
+      categoryScores: {},
+      findingCounts: {},
+      tier1OverallScore: 80,
+      tier1Grade: "B",
+      tier1CategoryScores: null,
+    };
+    const series = (targetId: string, hostname: string, targetType: string, percent: number | null, checked: number | null) => ({
+      targetId,
+      hostname,
+      targetType,
+      points: [],
+      latest,
+      postQuantumReadinessPercent: percent,
+      postQuantumCheckedHosts: checked,
+    });
+    mockedApiFetch.mockImplementation(async (url) => {
+      const u = url.toString();
+      if (u.includes("/compare"))
+        return jsonResponse([
+          series("t1", "own.example.com", "OWN", 67, 3),
+          series("t2", "rival.example.com", "COMPETITOR", null, 0),
+          series("t3", "flaky.example.com", "COMPETITOR", null, 2),
+          series("p1", "Main portfolio", "PORTFOLIO", null, null),
+        ]);
+      if (u.includes("/portfolios")) return jsonResponse([portfolio("p1", "Main portfolio", [])]);
+      return jsonResponse([
+        target("t1", "own.example.com", "OWN"),
+        target("t2", "rival.example.com", "COMPETITOR"),
+        target("t3", "flaky.example.com", "COMPETITOR"),
+      ]);
+    });
+
+    renderAt("/compare?view=leaderboard&targetIds=t1,t2,t3");
+
+    expect(await screen.findByRole("columnheader", { name: "PQ readiness" })).toBeInTheDocument();
+    const row = (hostname: string) => screen.getByRole("cell", { name: new RegExp(hostname.replace(/\./g, "\\.")) }).closest("tr")!;
+    expect(row("own.example.com")).toHaveTextContent("67%");
+    expect(row("own.example.com")).toHaveTextContent("(3 hosts)");
+    expect(row("rival.example.com")).toHaveTextContent("Not scanned");
+    // Checked, but nothing could be assessed - a dash, not 0%.
+    expect(row("flaky.example.com")).toHaveTextContent("—");
+    expect(row("flaky.example.com")).not.toHaveTextContent("0%");
+    expect(row("flaky.example.com")).toHaveTextContent("(2 hosts)");
+  });
 });

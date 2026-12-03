@@ -12,6 +12,8 @@ import org.freedonia.bloodhound.server.compare.dto.TrendPoint;
 import org.freedonia.bloodhound.server.portfolio.Portfolio;
 import org.freedonia.bloodhound.server.portfolio.PortfolioRepository;
 import org.freedonia.bloodhound.server.portfolio.PortfolioService;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumReadiness;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumStatusRepository;
 import org.freedonia.bloodhound.server.scoring.ScoreSnapshot;
 import org.freedonia.bloodhound.server.scoring.ScoreSnapshotRepository;
 import org.freedonia.bloodhound.server.scoring.dto.ScoreSnapshotSummary;
@@ -43,16 +45,19 @@ public class CompareController {
     private final ScoreSnapshotRepository scoreSnapshotRepository;
     private final PortfolioRepository portfolioRepository;
     private final PortfolioService portfolioService;
+    private final PostQuantumStatusRepository postQuantumStatusRepository;
 
     public CompareController(
             TargetRepository targetRepository,
             ScoreSnapshotRepository scoreSnapshotRepository,
             PortfolioRepository portfolioRepository,
-            PortfolioService portfolioService) {
+            PortfolioService portfolioService,
+            PostQuantumStatusRepository postQuantumStatusRepository) {
         this.targetRepository = targetRepository;
         this.scoreSnapshotRepository = scoreSnapshotRepository;
         this.portfolioRepository = portfolioRepository;
         this.portfolioService = portfolioService;
+        this.postQuantumStatusRepository = postQuantumStatusRepository;
     }
 
     /** Range keys the Compare page offers; anything else is a 400. */
@@ -92,11 +97,16 @@ public class CompareController {
         List<UUID> ids = targets.stream().map(Target::id).toList();
         Map<UUID, List<ScoreSnapshot>> daily = scoreSnapshotRepository.findDailyHistory(ids, from, to);
         Map<UUID, ScoreSnapshot> latest = scoreSnapshotRepository.findLatestForTargets(ids);
+        // One grouped query for every selected target - ids only holds targets already confirmed
+        // to be in the caller's organization just above.
+        Map<UUID, Map<String, Integer>> postQuantum =
+                postQuantumStatusRepository.countByStatusForTargets(ids, PostQuantumReadiness.cutoff(to));
         List<CompareSeries> targetSeries = targets.stream()
                 .map(target -> CompareSeries.of(
                         target,
                         daily.getOrDefault(target.id(), List.of()).stream().map(TrendPoint::of).toList(),
-                        latest.containsKey(target.id()) ? ScoreSnapshotSummary.from(latest.get(target.id())) : null))
+                        latest.containsKey(target.id()) ? ScoreSnapshotSummary.from(latest.get(target.id())) : null,
+                        PostQuantumReadiness.Counts.from(postQuantum.getOrDefault(target.id(), Map.of()))))
                 .toList();
 
         List<CompareSeries> portfolioSeries = effectivePortfolioIds.stream()

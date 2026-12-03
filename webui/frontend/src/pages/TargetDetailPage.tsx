@@ -11,6 +11,7 @@ import { FindingDiffView } from "../components/FindingDiffView";
 import { FindingsFilterBar, type FindingsFilterState } from "../components/FindingsFilterBar";
 import { GradeBadge } from "../components/GradeBadge";
 import { Modal } from "../components/Modal";
+import { PostQuantumReadinessPanel } from "../components/PostQuantumReadinessPanel";
 import { TechHostingPanel } from "../components/TechHostingPanel";
 import { ScanRunDrilldown } from "../components/ScanRunDrilldown";
 import { ScoreTrendChart } from "../components/ScoreTrendChart";
@@ -204,6 +205,7 @@ const SECTIONS: { id: string; label: string }[] = [
   { id: "authorization", label: "Authorization" },
   { id: "posture", label: "Posture" },
   { id: "tech", label: "Tech & Hosting" },
+  { id: "post-quantum", label: "Post-quantum" },
   { id: "findings", label: "Findings" },
   { id: "brand", label: "Brand" },
   { id: "subdomains", label: "Subdomains" },
@@ -427,6 +429,7 @@ export function TargetDetailPage() {
       queryClient.invalidateQueries({ queryKey: ["score-history", targetId] });
       queryClient.invalidateQueries({ queryKey: ["target", targetId] });
       queryClient.invalidateQueries({ queryKey: ["diff", targetId] });
+      queryClient.invalidateQueries({ queryKey: ["post-quantum-readiness", targetId] });
     }
   }, [runQuery.data?.status, runQuery.data?.id, activeRunId, targetId, queryClient]);
 
@@ -643,6 +646,13 @@ export function TargetDetailPage() {
         </h2>
         <div className="mb-10">
           <TechHostingPanel targetId={targetId} rootHostname={target?.hostname} />
+        </div>
+
+        <h2 id="post-quantum" className="mb-3 scroll-mt-14 font-mono text-sm uppercase tracking-widest text-slate-400">
+          Post-quantum readiness
+        </h2>
+        <div className="mb-10">
+          <PostQuantumReadinessPanel targetId={targetId} />
         </div>
 
         <div className="mb-3 flex items-center justify-between gap-3">

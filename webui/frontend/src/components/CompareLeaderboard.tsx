@@ -1,4 +1,5 @@
 import { GradeBadge } from "./GradeBadge";
+import { readinessStyle } from "./PostQuantumReadinessPanel";
 import { TargetTypeBadge } from "./TargetTypeBadge";
 import type { CompareScoreMode } from "./CompareTrendChart";
 import type { CompareSeries, Grade, ScoreSnapshot, TrendPoint } from "../lib/types";
@@ -39,6 +40,26 @@ function buildRows(series: CompareSeries[], mode: CompareScoreMode): Row[] {
       };
     })
     .sort((a, b) => b.score - a.score);
+}
+
+/** The target's post-quantum readiness percentage plus how many hosts it rests on; a dash for a portfolio. */
+function PostQuantumCell({ series }: { series: CompareSeries }) {
+  const checked = series.postQuantumCheckedHosts;
+  if (checked === null || checked === undefined) {
+    return <span className="font-mono text-xs text-slate-500">—</span>;
+  }
+  if (checked === 0) {
+    return <span className="font-mono text-xs text-slate-500">Not scanned</span>;
+  }
+  const percent = series.postQuantumReadinessPercent ?? null;
+  return (
+    <span className="font-mono text-xs">
+      <span className={readinessStyle(percent)}>{percent === null ? "—" : `${percent}%`}</span>
+      <span className="ml-1 text-slate-500">
+        ({checked} host{checked === 1 ? "" : "s"})
+      </span>
+    </span>
+  );
 }
 
 function DeltaBadge({ delta }: { delta: number | null }) {
@@ -100,6 +121,9 @@ export function CompareLeaderboard({
             <th className="px-4 py-3 font-normal">Target</th>
             <th className="px-4 py-3 font-normal">Grade</th>
             <th className="px-4 py-3 font-normal">Change</th>
+            <th className="px-4 py-3 font-normal" title="Share of assessed TLS hosts offering hybrid post-quantum key exchange, last 14 days">
+              PQ readiness
+            </th>
           </tr>
         </thead>
         <tbody>
@@ -131,6 +155,9 @@ export function CompareLeaderboard({
               </td>
               <td className="px-4 py-3">
                 <DeltaBadge delta={row.deltaSinceFirst} />
+              </td>
+              <td className="px-4 py-3">
+                <PostQuantumCell series={row.series} />
               </td>
             </tr>
           ))}

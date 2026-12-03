@@ -223,6 +223,33 @@ export interface WorkerStatus {
   currentHost: string | null;
 }
 
+export type PostQuantumStatus = "SUPPORTED" | "NOT_SUPPORTED" | "NO_TLS13" | "UNKNOWN";
+
+export interface PostQuantumHost {
+  hostname: string;
+  status: PostQuantumStatus;
+  /** The hybrid group the host selected - SUPPORTED only, otherwise null. */
+  group: string | null;
+  checkedAt: string;
+}
+
+/** GET /api/v1/targets/{id}/post-quantum-readiness - counts cover every host checked since cutoff; hosts is capped at hostLimit. */
+export interface PostQuantumReadiness {
+  supported: number;
+  notSupported: number;
+  noTls13: number;
+  unknown: number;
+  totalHosts: number;
+  /** SUPPORTED / (SUPPORTED + NOT_SUPPORTED + NO_TLS13), whole number - null when that denominator is 0. */
+  readinessPercent: number | null;
+  cutoff: string;
+  windowDays: number;
+  hostLimit: number;
+  hostsTruncated: boolean;
+  /** NOT_SUPPORTED first. */
+  hosts: PostQuantumHost[];
+}
+
 export interface TlsGradeFactor {
   ruleId: string;
   title: string;
@@ -353,6 +380,10 @@ export interface CompareSeries {
   targetType: TargetType | "PORTFOLIO";
   points: TrendPoint[];
   latest: ScoreSnapshot | null;
+  /** Same number as the target's PostQuantumReadiness.readinessPercent - null when no host was assessed, or for a portfolio. */
+  postQuantumReadinessPercent: number | null;
+  /** Hosts checked in the readiness window (UNKNOWN included) - null for a portfolio. */
+  postQuantumCheckedHosts: number | null;
 }
 
 export interface SeverityChange {

@@ -24,6 +24,7 @@ import org.freedonia.bloodhound.server.compare.dto.TrendPoint;
 import org.freedonia.bloodhound.server.portfolio.Portfolio;
 import org.freedonia.bloodhound.server.portfolio.PortfolioRepository;
 import org.freedonia.bloodhound.server.portfolio.PortfolioService;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumStatusRepository;
 import org.freedonia.bloodhound.server.scoring.ScoreSnapshot;
 import org.freedonia.bloodhound.server.scoring.ScoreSnapshotRepository;
 import org.freedonia.bloodhound.server.target.Target;
@@ -37,8 +38,9 @@ class CompareControllerTest {
     private final ScoreSnapshotRepository scoreSnapshotRepository = mock(ScoreSnapshotRepository.class);
     private final PortfolioRepository portfolioRepository = mock(PortfolioRepository.class);
     private final PortfolioService portfolioService = mock(PortfolioService.class);
+    private final PostQuantumStatusRepository postQuantumStatusRepository = mock(PostQuantumStatusRepository.class);
     private final CompareController controller = new CompareController(
-            targetRepository, scoreSnapshotRepository, portfolioRepository, portfolioService);
+            targetRepository, scoreSnapshotRepository, portfolioRepository, portfolioService, postQuantumStatusRepository);
 
     private final UUID orgId = UUID.randomUUID();
     private final JwtPrincipal principal = new JwtPrincipal(UUID.randomUUID(), orgId, "VIEWER", "u@example.com");
@@ -163,5 +165,43 @@ class CompareControllerTest {
 
         assertThatThrownBy(() -> controller.compare(null, List.of(portfolioId), "all", principal))
                 .isInstanceOf(ResponseStatusException.class);
+    }
+
+    @Test
+    void postQuantumReadiness_perTarget_fromOneGroupedQueryOverTheWindow() {
+        UUID ready = UUID.randomUUID();
+        UUID notScanned = UUID.randomUUID();
+        UUID portfolioId = UUID.randomUUID();
+        when(targetRepository.findByIdAndOrganization(ready, orgId)).thenReturn(Optional.of(target(ready)));
+        when(targetRepository.findByIdAndOrganization(notScanned, orgId)).thenReturn(Optional.of(target(notScanned)));
+        when(portfolioRepository.findByIdAndOrganization(portfolioId, orgId)).thenReturn(Optional.of(portfolio(portfolioId)));
+        when(portfolioService.computeBlendedHistory(any(), any(), any())).thenReturn(List.of());
+        when(postQuantumStatusRepository.countByStatusForTargets(eq(List.of(ready, notScanned)), any()))
+                .thenReturn(Map.of(ready, Map.of("SUPPORTED", 2, "NOT_SUPPORTED", 1, "UNKNOWN", 4)));
+
+        Instant before = Instant.now();
+        var result = controller.compare(List.of(ready, notScanned), List.of(portfolioId), "30d", principal);
+
+        // 2 / (2 + 1) = 67%; the 4 UNKNOWN hosts are counted as checked but not in the percentage.
+        assertThat(result.get(0).postQuantumReadinessPercent()).isEqualTo(67);
+        assertThat(result.get(0).postQuantumCheckedHosts()).isEqualTo(7);
+        assertThat(result.get(1).postQuantumReadinessPercent()).isNull();
+        assertThat(result.get(1).postQuantumCheckedHosts()).isZero();
+        assertThat(result.get(2).postQuantumReadinessPercent()).isNull();
+        assertThat(result.get(2).postQuantumCheckedHosts()).isNull();
+        verify(postQuantumStatusRepository).countByStatusForTargets(
+                eq(List.of(ready, notScanned)),
+                argThat(cutoff -> !cutoff.isAfter(before.minus(14, ChronoUnit.DAYS).plusSeconds(5))
+                        && !cutoff.isBefore(before.minus(14, ChronoUnit.DAYS).minusSeconds(5))));
+    }
+
+    @Test
+    void targetInAnotherOrg_notFound_neverQueriesPostQuantumStatus() {
+        UUID foreign = UUID.randomUUID();
+        when(targetRepository.findByIdAndOrganization(foreign, orgId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> controller.compare(List.of(foreign), null, "all", principal))
+                .isInstanceOf(ResponseStatusException.class);
+        verify(postQuantumStatusRepository, never()).countByStatusForTargets(any(), any());
     }
 }
