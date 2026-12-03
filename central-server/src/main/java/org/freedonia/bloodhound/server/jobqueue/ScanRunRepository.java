@@ -76,6 +76,31 @@ public class ScanRunRepository {
                 .findFirst();
     }
 
+    /** Most recent started_at among this target's runs that queued any of the given (Tier 2)
+     * module types - i.e. its last deep scan, manual or scheduled. Deep scans share triggered_by
+     * values with Tier 1 runs (MANUAL/SCHEDULED), so this keys off the jobs a run queued instead.
+     * Empty means the target has never been deep-scanned. */
+    public Optional<Instant> findLastStartedAtWithModule(UUID targetId, java.util.Collection<String> moduleTypes) {
+        if (moduleTypes.isEmpty()) {
+            return Optional.empty();
+        }
+        String placeholders = String.join(",", java.util.Collections.nCopies(moduleTypes.size(), "?"));
+        Object[] args = new Object[moduleTypes.size() + 1];
+        args[0] = targetId;
+        int i = 1;
+        for (String moduleType : moduleTypes) {
+            args[i++] = moduleType;
+        }
+        return jdbc.query(
+                        "SELECT r.started_at FROM scan_runs r WHERE r.target_id = ? AND EXISTS ("
+                                + "SELECT 1 FROM scan_jobs j WHERE j.scan_run_id = r.id AND j.module_type IN ("
+                                + placeholders + ")) ORDER BY r.started_at DESC LIMIT 1",
+                        (rs, rowNum) -> rs.getTimestamp("started_at").toInstant(),
+                        args)
+                .stream()
+                .findFirst();
+    }
+
     private static final RowMapper<OrgScanRun> ORG_RUN_MAPPER =
             (rs, rowNum) -> new OrgScanRun(ROW_MAPPER.mapRow(rs, rowNum), rs.getString("target_hostname"));
 

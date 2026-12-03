@@ -267,9 +267,37 @@ public class ScanRunService {
         return run;
     }
 
+    /**
+     * Whether BREACH_CORRELATION is worth queueing at all. The worker's module is a no-op without
+     * HIBP_API_KEY, yet used to be queued for every target and reported COMPLETE with zero
+     * findings - 70 jobs a week on prod that looked like "checked, no breaches" while checking
+     * nothing. compose sets this from the key's presence (${HIBP_API_KEY:+true}) so the key itself
+     * never reaches central-server. A String, not a boolean: an unset key gives an empty value.
+     */
+    private boolean breachCorrelationEnabled;
+
+    @org.springframework.beans.factory.annotation.Value("${bloodhound.breach-correlation.enabled:}")
+    void setBreachCorrelationEnabled(String enabled) {
+        this.breachCorrelationEnabled = "true".equalsIgnoreCase(enabled == null ? "" : enabled.trim());
+    }
+
+    /**
+     * BREACH_CORRELATION only for OWN targets, and only when a key is configured: HIBP's domain
+     * search returns data only for domains verified as yours in the HIBP account, so for a
+     * competitor or watchlist target it can never return anything, key or not (see
+     * HibpBreachCorrelationSource).
+     */
+    private boolean shouldQueue(String moduleType, UUID targetId) {
+        if (!"BREACH_CORRELATION".equals(moduleType)) {
+            return true;
+        }
+        return breachCorrelationEnabled
+                && targetRepository.findById(targetId).map(t -> "OWN".equals(t.targetType())).orElse(false);
+    }
+
     private void insertTier1Jobs(UUID scanRunId, UUID targetId) {
         FanoutSelection fanout = buildSubdomainPayload(targetId, TIER1_SUBDOMAIN_CAP);
-        TIER1_MODULE_TYPES.forEach(moduleType -> scanJobRepository.insert(
+        TIER1_MODULE_TYPES.stream().filter(moduleType -> shouldQueue(moduleType, targetId)).forEach(moduleType -> scanJobRepository.insert(
                 scanRunId,
                 targetId,
                 moduleType,
@@ -337,7 +365,16 @@ public class ScanRunService {
      * addition to a deep scan's total job count.
      */
     public ScanRun createDeepScan(UUID targetId, UUID triggeredByUserId) {
-        ScanRun run = scanRunRepository.insert(targetId, "MANUAL", triggeredByUserId);
+        return createDeepScan(targetId, "MANUAL", triggeredByUserId);
+    }
+
+    /**
+     * Same as {@link #createDeepScan(UUID, UUID)} with an explicit trigger - ScanAutoScheduler
+     * uses "SCHEDULED" (no user) for its daily deep scans of AUTHORIZED targets. The same
+     * caller-must-check-authorization contract applies.
+     */
+    public ScanRun createDeepScan(UUID targetId, String triggeredBy, UUID triggeredByUserId) {
+        ScanRun run = scanRunRepository.insert(targetId, triggeredBy, triggeredByUserId);
         insertTier1Jobs(run.id(), targetId);
         Target target = targetRepository.findById(targetId).orElseThrow();
         FanoutSelection fanout = buildSubdomainPayload(targetId, TIER2_SUBDOMAIN_CAP);
