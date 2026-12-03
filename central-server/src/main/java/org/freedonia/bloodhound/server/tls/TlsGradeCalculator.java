@@ -61,7 +61,9 @@ public final class TlsGradeCalculator {
             "TLS_HSTS_SHORT_MAX_AGE",
             "TLS_HSTS_PRELOAD_NOT_ELIGIBLE",
             "TLS_HSTS_NOT_ON_PRELOAD_LIST",
-            "TLS_CERT_EXPIRING_SOON");
+            "TLS_CERT_EXPIRING_SOON",
+            // Qualys does not grade post-quantum support; it is still an actionable item.
+            "TLS_NO_POST_QUANTUM_KEY_EXCHANGE");
 
     /** A single finding's contribution to the grade - ruleId/title straight from the finding itself, impact is this calculator's own explanation of what it capped and why. */
     public record Factor(String ruleId, String title, String impact) {}

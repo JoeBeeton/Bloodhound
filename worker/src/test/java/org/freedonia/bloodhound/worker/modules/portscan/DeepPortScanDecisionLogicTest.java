@@ -187,6 +187,115 @@ class DeepPortScanDecisionLogicTest {
         assertThat(findings).extracting(RawFinding::ruleId).doesNotContain("NETWORK_SSH_WEAK_ALGORITHM_SUPPORTED");
     }
 
+    private static final String SSH_PQ_RULE = "NETWORK_SSH_NO_POST_QUANTUM_KEY_EXCHANGE";
+
+    private static PortDetail sshPortWithKex(String kex, String family) {
+        return new PortDetail(22, "ssh", "OpenSSH", "8.4p1", kex == null ? Map.of() : Map.of("ssh-kex", kex), family);
+    }
+
+    @Test
+    void sshKexWithoutPostQuantum_flagsMediumFindingWithOfferedList() {
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                "example.com",
+                List.of(sshPortWithKex(
+                        "curve25519-sha256, curve25519-sha256@libssh.org, ecdh-sha2-nistp256, "
+                                + "diffie-hellman-group14-sha256, kex-strict-s-v00@openssh.com",
+                        "IPv4")));
+        RawFinding finding = findings.stream()
+                .filter(f -> f.ruleId().equals(SSH_PQ_RULE))
+                .findFirst()
+                .orElseThrow();
+        assertThat(finding.severity().name()).isEqualTo("MEDIUM");
+        assertThat(finding.affectedAsset()).isEqualTo("example.com:22");
+        assertThat(finding.evidence()).containsEntry("port", 22).containsEntry("kexAlgorithms", List.of(
+                "curve25519-sha256",
+                "curve25519-sha256@libssh.org",
+                "ecdh-sha2-nistp256",
+                "diffie-hellman-group14-sha256",
+                "kex-strict-s-v00@openssh.com"));
+        assertThat(finding.description()).contains("curve25519-sha256");
+    }
+
+    @Test
+    void sshKexWithPostQuantum_noFinding() {
+        for (String pq : List.of(
+                "mlkem768x25519-sha256",
+                "sntrup761x25519-sha512",
+                "sntrup761x25519-sha512@openssh.com",
+                "MLKEM768X25519-SHA256")) {
+            List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                    "example.com", List.of(sshPortWithKex("curve25519-sha256, " + pq + ", ecdh-sha2-nistp256", "IPv4")));
+            assertThat(findings).extracting(RawFinding::ruleId).as(pq).doesNotContain(SSH_PQ_RULE);
+        }
+    }
+
+    @Test
+    void sshKexMissingOrBlank_noFinding() {
+        for (String kex : java.util.Arrays.asList(null, "", "   ", " , ,")) {
+            List<RawFinding> findings =
+                    DeepPortScanDecisionLogic.decide("example.com", List.of(sshPortWithKex(kex, "IPv4")));
+            assertThat(findings).extracting(RawFinding::ruleId).doesNotContain(SSH_PQ_RULE);
+        }
+    }
+
+    @Test
+    void sshKexOnBothFamilies_oneFinding() {
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                "example.com",
+                List.of(sshPortWithKex("curve25519-sha256", "IPv4"), sshPortWithKex("curve25519-sha256", "IPv6")));
+        assertThat(findings).extracting(RawFinding::ruleId).containsOnlyOnce(SSH_PQ_RULE);
+    }
+
+    @Test
+    void sshKexHugeList_evidenceBounded_butWholeListEvaluated() {
+        StringBuilder kex = new StringBuilder();
+        for (int i = 0; i < 500; i++) {
+            kex.append("kex-").append(i).append("@example.com, ");
+        }
+        List<RawFinding> flagged =
+                DeepPortScanDecisionLogic.decide("example.com", List.of(sshPortWithKex(kex.toString(), "IPv4")));
+        RawFinding finding = flagged.stream().filter(f -> f.ruleId().equals(SSH_PQ_RULE)).findFirst().orElseThrow();
+        assertThat((List<?>) finding.evidence().get("kexAlgorithms")).hasSize(40);
+        assertThat(finding.evidence()).containsEntry("kexAlgorithmCount", 500);
+
+        List<RawFinding> pqAtTheEnd = DeepPortScanDecisionLogic.decide(
+                "example.com", List.of(sshPortWithKex(kex + "mlkem768x25519-sha256", "IPv4")));
+        assertThat(pqAtTheEnd).extracting(RawFinding::ruleId).doesNotContain(SSH_PQ_RULE);
+    }
+
+    @Test
+    void sshKexInvalidNames_droppedFromEvidenceAndDescription_notTruncated() {
+        String tooLong = "a".repeat(65);
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                "example.com",
+                List.of(sshPortWithKex(
+                        "curve25519-sha256, <script>alert(1)</script>, bad name, " + tooLong
+                                + ", \u00e9cdh, ecdh-sha2-nistp256, x\ny",
+                        "IPv4")));
+        RawFinding finding = findings.stream().filter(f -> f.ruleId().equals(SSH_PQ_RULE)).findFirst().orElseThrow();
+        assertThat(finding.evidence()).containsEntry("kexAlgorithms", List.of("curve25519-sha256", "ecdh-sha2-nistp256"));
+        assertThat(finding.description())
+                .doesNotContain("<script>")
+                .doesNotContain("bad name")
+                .doesNotContain("a".repeat(64))
+                .doesNotContain("\n");
+    }
+
+    @Test
+    void sshKexWithOnlyInvalidNames_noFinding() {
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                "example.com", List.of(sshPortWithKex("<b>x</b>, " + "a".repeat(65) + ", bad name", "IPv4")));
+        assertThat(findings).extracting(RawFinding::ruleId).doesNotContain(SSH_PQ_RULE);
+    }
+
+    @Test
+    void sshKexPqMarkerOnlyInsideAnInvalidName_doesNotCountAsPostQuantum() {
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide(
+                "example.com", List.of(sshPortWithKex("curve25519-sha256, mlkem768 fake name", "IPv4")));
+        RawFinding finding = findings.stream().filter(f -> f.ruleId().equals(SSH_PQ_RULE)).findFirst().orElseThrow();
+        assertThat(finding.evidence()).containsEntry("kexAlgorithms", List.of("curve25519-sha256"));
+    }
+
     @Test
     void fullPortSurfaceSummary_alwaysIncludesExactOpenPortCountAndList() {
         List<RawFinding> findings =

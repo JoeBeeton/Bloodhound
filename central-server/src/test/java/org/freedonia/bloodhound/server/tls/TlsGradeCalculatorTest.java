@@ -167,6 +167,15 @@ class TlsGradeCalculatorTest {
                 .isEqualTo("A");
     }
 
+    @Test
+    void noPostQuantumKeyExchange_doesNotCapGradeButBlocksAPlus() {
+        TlsGradeCalculator.Result result = TlsGradeCalculator.calculate(
+                List.of(new TlsFindingRow("TLS_NO_POST_QUANTUM_KEY_EXCHANGE", "title", null, null)));
+        assertThat(result.grade()).isEqualTo("A");
+        assertThat(result.factors()).extracting(TlsGradeCalculator.Factor::impact)
+                .containsExactly("Keeps grade at A rather than A+");
+    }
+
     /**
      * Documents the class's own known limitation (see its javadoc): a literally-perfect host
      * (zero open TLS findings) is indistinguishable from "never scanned" - both read as

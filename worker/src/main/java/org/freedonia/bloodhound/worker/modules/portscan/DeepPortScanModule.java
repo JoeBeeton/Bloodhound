@@ -174,6 +174,10 @@ public class DeepPortScanModule implements ScanModule {
             try {
                 var algorithms = Zgrab2JsonParser.parseSshAlgorithms(zgrab2Fetcher.sshJson(ip, port));
                 if (algorithms.isPresent()) {
+                    // The full server offer, for NETWORK_SSH_NO_POST_QUANTUM_KEY_EXCHANGE.
+                    if (!algorithms.get().kexAlgorithms().isEmpty()) {
+                        scriptOutputs.put("ssh-kex", String.join(", ", algorithms.get().kexAlgorithms()));
+                    }
                     var weak = SshAlgorithmDecisionLogic.findWeak(algorithms.get());
                     if (!weak.isEmpty()) {
                         scriptOutputs.put("ssh-weak-kex", String.join(", ", weak.kex()));

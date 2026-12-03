@@ -23,6 +23,10 @@ class RuleCoverage {
             "NETWORK_ANONYMOUS_FTP",
             "NETWORK_FULL_PORT_SURFACE",
             "NETWORK_SSH_WEAK_ALGORITHM_SUPPORTED",
+            "NETWORK_SSH_NO_POST_QUANTUM_KEY_EXCHANGE",
+            // The fixture TLS server does not offer TLS 1.3, so the probe never runs there;
+            // covered by PostQuantumKeyExchangeProbeTest's loopback servers instead.
+            "TLS_NO_POST_QUANTUM_KEY_EXCHANGE",
             "BRAND_IMPERSONATING_APP_DETECTED",
             "BRAND_TYPOSQUAT_HOSTING_LIVE_SITE",
             "TLS_HSTS_NOT_ON_PRELOAD_LIST",

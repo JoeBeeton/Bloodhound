@@ -210,6 +210,12 @@ public final class DeepPortScanDecisionLogic {
                     .filter(d -> hasAnySshWeakAlgorithm(d.scriptOutputs()))
                     .findFirst()
                     .ifPresent(d -> findings.add(sshWeakAlgorithmFinding(hostname, portId, d.scriptOutputs())));
+
+            details.stream()
+                    .map(d -> sshKexAlgorithms(d.scriptOutputs()))
+                    .filter(kex -> !kex.isEmpty() && kex.stream().noneMatch(DeepPortScanDecisionLogic::isPostQuantumKex))
+                    .findFirst()
+                    .ifPresent(kex -> findings.add(sshNoPostQuantumFinding(hostname, portId, kex)));
         }
 
         List<Integer> allOpenPortIds = new ArrayList<>(byPort.keySet());
@@ -256,6 +262,61 @@ public final class DeepPortScanDecisionLogic {
     private static boolean hasAnySshWeakAlgorithm(Map<String, String> scriptOutputs) {
         return SSH_WEAK_SCRIPT_OUTPUT_KEYS.stream()
                 .anyMatch(key -> scriptOutputs.get(key) != null && !scriptOutputs.get(key).isBlank());
+    }
+
+    /** ML-KEM (mlkem768x25519-sha256) and Streamlined NTRU Prime (sntrup761x25519-sha512[@openssh.com]) hybrids. */
+    private static final List<String> SSH_POST_QUANTUM_KEX_MARKERS = List.of("mlkem", "sntrup761");
+
+    static boolean isPostQuantumKex(String algorithm) {
+        String lower = algorithm.toLowerCase(java.util.Locale.ROOT);
+        return SSH_POST_QUANTUM_KEX_MARKERS.stream().anyMatch(lower::contains);
+    }
+
+    /**
+     * A plausible SSH algorithm name (RFC 4251 6: printable US-ASCII, at most 64 characters), narrowed
+     * to the characters real names use. The list is server-supplied; anything else is dropped.
+     */
+    private static final java.util.regex.Pattern SSH_ALGORITHM_NAME =
+            java.util.regex.Pattern.compile("[A-Za-z0-9@._+-]{1,64}");
+
+    /**
+     * The server's kex list from DeepPortScanModule's "ssh-kex" output with invalid names dropped,
+     * or empty when it was not captured or no valid name remains.
+     */
+    static List<String> sshKexAlgorithms(Map<String, String> scriptOutputs) {
+        String value = scriptOutputs.get("ssh-kex");
+        if (value == null || value.isBlank()) {
+            return List.of();
+        }
+        return java.util.Arrays.stream(value.split(","))
+                .map(String::trim)
+                .filter(name -> SSH_ALGORITHM_NAME.matcher(name).matches())
+                .toList();
+    }
+
+    /** Evidence bound: the list comes from the server. */
+    private static final int SSH_KEX_EVIDENCE_MAX_ENTRIES = 40;
+
+    private static RawFinding sshNoPostQuantumFinding(String hostname, int portId, List<String> offered) {
+        List<String> kexAlgorithms = offered.stream().limit(SSH_KEX_EVIDENCE_MAX_ENTRIES).toList();
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("port", portId);
+        evidence.put("kexAlgorithms", kexAlgorithms);
+        if (offered.size() > kexAlgorithms.size()) {
+            evidence.put("kexAlgorithmCount", offered.size());
+        }
+        return new RawFinding(
+                "NETWORK_SSH_NO_POST_QUANTUM_KEY_EXCHANGE",
+                Severity.MEDIUM,
+                Category.NETWORK,
+                "SSH server offers no post-quantum key exchange",
+                "The deep scan's SSH handshake probe found this server offers no post-quantum hybrid key "
+                        + "exchange (such as mlkem768x25519-sha256 or sntrup761x25519-sha512) - offered: "
+                        + String.join(", ", kexAlgorithms) + ". Sessions rely on classical key exchange alone, so "
+                        + "traffic recorded today could be decrypted later once a large enough quantum computer "
+                        + "exists (\"harvest now, decrypt later\").",
+                hostname + ":" + portId,
+                evidence);
     }
 
     private static RawFinding sshWeakAlgorithmFinding(String hostname, int portId, Map<String, String> scriptOutputs) {
