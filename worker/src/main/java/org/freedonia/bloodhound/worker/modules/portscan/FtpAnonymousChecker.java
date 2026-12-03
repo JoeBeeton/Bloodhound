@@ -130,7 +130,8 @@ final class FtpAnonymousChecker {
         out.flush();
         String passResponse = readLineCapped(in);
         if (passResponse != null && passResponse.startsWith("230")) {
-            return "Anonymous FTP login succeeded: " + passResponse;
+            // The reply text is the server's own: printable ASCII only and bounded before it is stored.
+            return "Anonymous FTP login succeeded: " + Zgrab2JsonParser.sanitizeServerText(passResponse);
         }
         return null;
     }

@@ -12,6 +12,10 @@ import java.util.regex.Pattern;
  * another. This covers the common, self-announcing cases only; anything
  * else is reported with the raw banner text as evidence and no name/version
  * guess, which is honest rather than fabricated precision.
+ *
+ * <p>DeepPortScanModule only passes text Zgrab2JsonParser has already sanitised (printable ASCII,
+ * at most {@link Zgrab2JsonParser#MAX_SERVER_TEXT_CHARS} characters), so the product stored here is
+ * bounded; the matching below does not rely on that.
  */
 public final class BannerDecisionLogic {
 
