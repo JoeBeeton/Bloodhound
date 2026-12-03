@@ -9,6 +9,7 @@ import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
 import org.freedonia.bloodhound.server.fingerprint.FingerprintIngestionService;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumIngestionService;
 import org.freedonia.bloodhound.server.subdomain.SubdomainIngestionService;
 import org.freedonia.bloodhound.server.target.TargetRepository;
 import org.freedonia.bloodhound.server.typosquat.TyposquatIngestionService;
@@ -33,6 +34,7 @@ public class JobLifecycleService {
     private final FingerprintIngestionService fingerprintIngestionService;
     private final TyposquatIngestionService typosquatIngestionService;
     private final BucketBruteForceIngestionService bucketBruteForceIngestionService;
+    private final PostQuantumIngestionService postQuantumIngestionService;
     private final TargetRepository targetRepository;
     private final WorkerRepository workerRepository;
     private final int leaseMinutes;
@@ -48,6 +50,7 @@ public class JobLifecycleService {
             FingerprintIngestionService fingerprintIngestionService,
             TyposquatIngestionService typosquatIngestionService,
             BucketBruteForceIngestionService bucketBruteForceIngestionService,
+            PostQuantumIngestionService postQuantumIngestionService,
             TargetRepository targetRepository,
             WorkerRepository workerRepository,
             @Value("${bloodhound.jobqueue.lease-minutes:5}") int leaseMinutes) {
@@ -61,6 +64,7 @@ public class JobLifecycleService {
         this.fingerprintIngestionService = fingerprintIngestionService;
         this.typosquatIngestionService = typosquatIngestionService;
         this.bucketBruteForceIngestionService = bucketBruteForceIngestionService;
+        this.postQuantumIngestionService = postQuantumIngestionService;
         this.targetRepository = targetRepository;
         this.workerRepository = workerRepository;
         this.leaseMinutes = leaseMinutes;
@@ -125,8 +129,12 @@ public class JobLifecycleService {
         // normal list, and separately persists every (candidate, provider)
         // it checked into bucket_brute_force_checks purely so the *next*
         // deep scan's job payload can exclude names already tried recently
-        // (see ScanRunService#createDeepScan). Every other module type's
-        // rawMetadata is ignored here.
+        // (see ScanRunService#createDeepScan). TLS_ANALYSIS goes through the
+        // normal findings path too, and additionally persists each assessed
+        // host's post-quantum key-exchange status (passing hosts included)
+        // into tls_post_quantum_status for the readiness view - see
+        // PostQuantumIngestionService. Every other module type's rawMetadata
+        // is ignored here.
         List<FindingPayload> effectiveFindings;
         Set<String> unevaluatedRules =
                 org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.from(rawMetadata);
@@ -164,6 +172,14 @@ public class JobLifecycleService {
             effectiveFindings = findings;
         } else if ("BUCKET_BRUTE_FORCE".equals(job.moduleType())) {
             bucketBruteForceIngestionService.ingest(job.targetId(), rawMetadata);
+            effectiveFindings = findings;
+        } else if ("TLS_ANALYSIS".equals(job.moduleType())) {
+            // The target's hostname bounds which hosts the worker may report a status for.
+            String hostname = targetRepository
+                    .findById(job.targetId())
+                    .map(org.freedonia.bloodhound.server.target.Target::hostname)
+                    .orElse(null);
+            postQuantumIngestionService.ingest(job.targetId(), hostname, rawMetadata);
             effectiveFindings = findings;
         } else {
             effectiveFindings = findings;

@@ -20,6 +20,7 @@ import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
 import org.freedonia.bloodhound.server.fingerprint.FingerprintIngestionService;
+import org.freedonia.bloodhound.server.postquantum.PostQuantumIngestionService;
 import org.freedonia.bloodhound.server.subdomain.SubdomainIngestionService;
 import org.freedonia.bloodhound.server.target.Target;
 import org.freedonia.bloodhound.server.target.TargetRepository;
@@ -41,12 +42,14 @@ class JobLifecycleServiceTest {
     private final TyposquatIngestionService typosquatIngestionService = mock(TyposquatIngestionService.class);
     private final BucketBruteForceIngestionService bucketBruteForceIngestionService =
             mock(BucketBruteForceIngestionService.class);
+    private final PostQuantumIngestionService postQuantumIngestionService = mock(PostQuantumIngestionService.class);
     private final TargetRepository targetRepository = mock(TargetRepository.class);
     private final WorkerRepository workerRepository = mock(WorkerRepository.class);
     private final JobLifecycleService service = new JobLifecycleService(
             scanJobRepository, scanJobAttemptRepository, scanRunService, resultIngestionService,
             subdomainIngestionService, whoisIngestionService, ctCheckResultService, fingerprintIngestionService,
-            typosquatIngestionService, bucketBruteForceIngestionService, targetRepository, workerRepository, 5);
+            typosquatIngestionService, bucketBruteForceIngestionService, postQuantumIngestionService, targetRepository,
+            workerRepository, 5);
 
     private final UUID jobId = UUID.randomUUID();
     private final UUID targetId = UUID.randomUUID();
@@ -187,6 +190,35 @@ class JobLifecycleServiceTest {
 
         verify(resultIngestionService).ingest(
                 scanRunId, targetId, "DNS_POSTURE", null, List.of(), null, Set.of("DNS_DMARC_MISSING", "DNS_CAA_MISSING"), Map.of());
+    }
+
+    @Test
+    void result_tlsAnalysisModule_postQuantumStatusIngestedAgainstTheTargetsHostname_findingsStillReconciled() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("TLS_ANALYSIS")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+        when(targetRepository.findById(targetId)).thenReturn(Optional.of(new Target(
+                targetId, UUID.randomUUID(), "example.com", "OWN", "UNAUTHORIZED", 3600, Instant.now(), true, Instant.now(), null)));
+        FindingPayload payload = findingPayload();
+        Map<String, Object> rawMetadata = Map.of(
+                "hostsCovered", List.of("example.com"),
+                "postQuantumByHost", Map.of("example.com", Map.of("status", "NOT_SUPPORTED")));
+
+        service.result(jobId, workerId, null, List.of(payload), rawMetadata, List.of());
+
+        verify(postQuantumIngestionService).ingest(targetId, "example.com", rawMetadata);
+        verify(resultIngestionService).ingest(
+                scanRunId, targetId, "TLS_ANALYSIS", null, List.of(payload), Set.of("example.com"), Set.of(), Map.of());
+    }
+
+    @Test
+    void result_otherModule_neverIngestsPostQuantumStatus() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("HTTP_HEADERS")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+        Map<String, Object> rawMetadata = Map.of("postQuantumByHost", Map.of("example.com", Map.of("status", "SUPPORTED")));
+
+        service.result(jobId, workerId, null, List.of(), rawMetadata, List.of());
+
+        verify(postQuantumIngestionService, never()).ingest(any(), any(), any());
     }
 
     @Test
