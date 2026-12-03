@@ -28,7 +28,35 @@ public record TlsFetchResult(
         boolean sslv3Supported,
         String negotiatedProtocol,
         boolean tls13Supported,
-        String hstsPreloadListStatus) {
+        String hstsPreloadListStatus,
+        PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange) {
+
+    /**
+     * postQuantumKeyExchange: the hybrid ML-KEM group probe (see PostQuantumKeyExchangeProbe), only
+     * run when the TLS 1.3 probe succeeded; null when it was not run.
+     */
+    public TlsFetchResult(
+            Instant certNotAfter,
+            boolean chainTrusted,
+            String cipherSuite,
+            boolean tls1Supported,
+            boolean tls11Supported,
+            boolean httpsReachable,
+            String hstsHeaderValue,
+            String certIssuer,
+            String weakCipherNegotiated,
+            List<String> certDnsNames,
+            String certSignatureAlgorithm,
+            String certPublicKeyAlgorithm,
+            Integer certPublicKeyBits,
+            boolean sslv3Supported,
+            String negotiatedProtocol,
+            boolean tls13Supported,
+            String hstsPreloadListStatus) {
+        this(certNotAfter, chainTrusted, cipherSuite, tls1Supported, tls11Supported, httpsReachable, hstsHeaderValue,
+                certIssuer, weakCipherNegotiated, certDnsNames, certSignatureAlgorithm, certPublicKeyAlgorithm,
+                certPublicKeyBits, sslv3Supported, negotiatedProtocol, tls13Supported, hstsPreloadListStatus, null);
+    }
 
     /**
      * sslv3Supported/tls13Supported: dedicated per-protocol probes, same shape as tls1Supported/

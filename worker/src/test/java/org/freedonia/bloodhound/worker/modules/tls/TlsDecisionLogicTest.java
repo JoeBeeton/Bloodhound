@@ -495,4 +495,76 @@ class TlsDecisionLogicTest {
         assertThat(ruleIds(TlsDecisionLogic.decide("example.com", healthy(NOW.plus(200, ChronoUnit.DAYS)), NOW)))
                 .doesNotContain("TLS_CERT_KEY_TOO_SHORT");
     }
+
+    // ---- TLS_NO_POST_QUANTUM_KEY_EXCHANGE ----
+
+    private static final String PQ_RULE = "TLS_NO_POST_QUANTUM_KEY_EXCHANGE";
+
+    private static final PostQuantumKeyExchangeProbe.Result PQ_SUPPORTED = new PostQuantumKeyExchangeProbe.Result(
+            PostQuantumKeyExchangeProbe.Status.SUPPORTED, "X25519MLKEM768", null, "HelloRetryRequest selected X25519MLKEM768");
+    private static final PostQuantumKeyExchangeProbe.Result PQ_NOT_SUPPORTED = new PostQuantumKeyExchangeProbe.Result(
+            PostQuantumKeyExchangeProbe.Status.NOT_SUPPORTED, null, "handshake_failure (40)", "server rejected every offered group");
+    private static final PostQuantumKeyExchangeProbe.Result PQ_UNKNOWN =
+            new PostQuantumKeyExchangeProbe.Result(PostQuantumKeyExchangeProbe.Status.UNKNOWN, null, null, "deadline exceeded");
+
+    private static TlsFetchResult withPq(boolean tls13, PostQuantumKeyExchangeProbe.Result pq) {
+        return new TlsFetchResult(
+                NOW.plus(200, ChronoUnit.DAYS), true, "TLS_AES_128_GCM_SHA256", false, false, true,
+                "max-age=31536000; includeSubDomains", KNOWN_ISSUER, null, null, null, null, null, false,
+                tls13 ? "TLSv1.3" : "TLSv1.2", tls13, null, pq);
+    }
+
+    @Test
+    void pq_tls13AndNotSupported_mediumFindingPerHostWithEvidence() {
+        TlsDecisionLogic.Evaluation evaluation =
+                TlsDecisionLogic.evaluate("www.example.com", withPq(true, PQ_NOT_SUPPORTED), NOW);
+        RawFinding finding = evaluation.findings().stream()
+                .filter(f -> f.ruleId().equals(PQ_RULE))
+                .findFirst()
+                .orElseThrow();
+        assertThat(finding.severity().name()).isEqualTo("MEDIUM");
+        assertThat(finding.affectedAsset()).isEqualTo("www.example.com");
+        assertThat(finding.evidence())
+                .containsEntry("groupsOffered", List.of("X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024"))
+                .containsEntry("alertReceived", "handshake_failure (40)");
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+        assertThat(ruleIds(evaluation.findings())).containsOnlyOnce(PQ_RULE);
+    }
+
+    @Test
+    void pq_tls13AndSupported_noFindingAndEvaluated_soAnOpenFindingResolves() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withPq(true, PQ_SUPPORTED), NOW);
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+    }
+
+    @Test
+    void pq_tls13AndUnknown_noFindingAndUnevaluated_soAnOpenFindingIsKept() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withPq(true, PQ_UNKNOWN), NOW);
+        assertThat(ruleIds(evaluation.findings())).doesNotContain(PQ_RULE);
+        assertThat(evaluation.unevaluatedRules()).containsExactly(PQ_RULE);
+    }
+
+    @Test
+    void pq_tls13AndProbeNotRun_treatedAsUnknown() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withPq(true, null), NOW);
+        assertThat(ruleIds(evaluation.findings())).doesNotContain(PQ_RULE);
+        assertThat(evaluation.unevaluatedRules()).containsExactly(PQ_RULE);
+    }
+
+    @Test
+    void pq_withoutTls13_neverAFindingAndNotUnevaluated_whateverTheProbeSaid() {
+        for (PostQuantumKeyExchangeProbe.Result pq : java.util.Arrays.asList(PQ_SUPPORTED, PQ_NOT_SUPPORTED, PQ_UNKNOWN, null)) {
+            TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withPq(false, pq), NOW);
+            assertThat(ruleIds(evaluation.findings())).doesNotContain(PQ_RULE).contains("TLS_1_3_NOT_SUPPORTED");
+            assertThat(evaluation.unevaluatedRules()).isEmpty();
+        }
+    }
+
+    @Test
+    void pq_decideMatchesEvaluateFindings() {
+        TlsFetchResult r = withPq(true, PQ_NOT_SUPPORTED);
+        assertThat(TlsDecisionLogic.decide("example.com", r, NOW))
+                .isEqualTo(TlsDecisionLogic.evaluate("example.com", r, NOW).findings());
+    }
 }

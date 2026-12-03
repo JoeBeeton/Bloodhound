@@ -48,6 +48,8 @@ import org.slf4j.LoggerFactory;
  *       determine legacy-protocol support.
  *   <li>A zgrab2 handshake offering only known-weak cipher suites - see
  *       {@link WeakCipherProbe} for why the JDK can't do this one itself.
+ *   <li>A hand-built TLS 1.3 ClientHello offering only hybrid post-quantum groups, when TLS 1.3
+ *       is supported - see {@link PostQuantumKeyExchangeProbe}.
  * </ol>
  *
  * <p>Plus a plain HTTPS GET to read the Strict-Transport-Security header.
@@ -74,6 +76,7 @@ public class TlsFetcher {
     private static final Logger log = LoggerFactory.getLogger(TlsFetcher.class);
 
     private final WeakCipherProbe weakCipherProbe = new WeakCipherProbe();
+    private final PostQuantumKeyExchangeProbe postQuantumProbe = new PostQuantumKeyExchangeProbe();
     private final HstsPreloadClient hstsPreloadClient = new HstsPreloadClient();
 
     private static final X509TrustManager PERMISSIVE_TRUST_MANAGER = new X509TrustManager() {
@@ -106,7 +109,7 @@ public class TlsFetcher {
             String preloadStatus = preloadListStatusIfClaimed(hostname, hsts.headerValue());
             return new TlsFetchResult(
                     null, true, null, false, false, hsts.reachable(), hsts.headerValue(), null, weakOnly, null, null,
-                    null, null, false, null, false, preloadStatus);
+                    null, null, false, null, false, preloadStatus, null);
         }
         boolean chainTrusted = isChainTrusted(hostname);
         boolean sslv3 = probeProtocol(hostname, "SSLv3");
@@ -118,6 +121,12 @@ public class TlsFetcher {
         String weakCipher = weakCipherProbe
                 .negotiatedWeakSuite(capture.connectedAddress(), hostname, PORT)
                 .orElse(null);
+        // Only meaningful for a TLS 1.3 server: the probe offers nothing else. Without 1.3 the host
+        // already gets TLS_1_3_NOT_SUPPORTED.
+        PostQuantumKeyExchangeProbe.Result postQuantum = tls13 ? postQuantumProbe.probe(hostname) : null;
+        if (postQuantum != null && postQuantum.status() == PostQuantumKeyExchangeProbe.Status.UNKNOWN) {
+            log.debug("post-quantum key exchange probe of {} inconclusive: {}", hostname, postQuantum.detail());
+        }
 
         return new TlsFetchResult(
                 capture.notAfter(),
@@ -136,7 +145,8 @@ public class TlsFetcher {
                 sslv3,
                 capture.protocolVersion(),
                 tls13,
-                preloadStatus);
+                preloadStatus,
+                postQuantum);
     }
 
     /**

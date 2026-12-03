@@ -37,7 +37,9 @@ class TlsRulesIT {
                 "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN",
                 "TLS_CERT_HOSTNAME_MISMATCH",
                 "TLS_NO_FORWARD_SECRECY",
-                "TLS_WEAK_CIPHER_SUITE");
+                "TLS_WEAK_CIPHER_SUITE",
+                // No TLS 1.3 on the fixture: TLS_1_3_NOT_SUPPORTED covers it, the PQ rule must not fire.
+                "TLS_NO_POST_QUANTUM_KEY_EXCHANGE");
         assertLegacy(result);
     }
 

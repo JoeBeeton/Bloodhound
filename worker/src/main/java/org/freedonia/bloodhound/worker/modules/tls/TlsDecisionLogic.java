@@ -6,6 +6,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.freedonia.bloodhound.common.findings.Category;
@@ -49,10 +50,23 @@ public final class TlsDecisionLogic {
             "ssl.com",
             "identrust");
 
+    static final String NO_POST_QUANTUM_RULE = "TLS_NO_POST_QUANTUM_KEY_EXCHANGE";
+
     private TlsDecisionLogic() {}
 
+    /**
+     * findings plus the rules this host could not be evaluated for this run - see
+     * {@link org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules#BY_HOST_METADATA_KEY}.
+     */
+    public record Evaluation(List<RawFinding> findings, Set<String> unevaluatedRules) {}
+
     public static List<RawFinding> decide(String hostname, TlsFetchResult r, Instant now) {
+        return evaluate(hostname, r, now).findings();
+    }
+
+    public static Evaluation evaluate(String hostname, TlsFetchResult r, Instant now) {
         List<RawFinding> findings = new ArrayList<>();
+        Set<String> unevaluated = Set.of();
 
         if (r.certNotAfter() != null) {
             if (r.certNotAfter().isBefore(now)) {
@@ -108,6 +122,24 @@ public final class TlsDecisionLogic {
         // rather than leaving it to be inferred from silence.
         if (!r.tls13Supported()) {
             findings.add(finding("TLS_1_3_NOT_SUPPORTED", Severity.LOW, hostname, Map.of()));
+        }
+
+        // Only asked of TLS 1.3 hosts (the others already have TLS_1_3_NOT_SUPPORTED). An
+        // inconclusive probe, or one that was not run, leaves any open finding as it is rather
+        // than resolving it.
+        if (r.tls13Supported()) {
+            PostQuantumKeyExchangeProbe.Result pq = r.postQuantumKeyExchange();
+            if (pq != null && pq.status() == PostQuantumKeyExchangeProbe.Status.NOT_SUPPORTED) {
+                findings.add(finding(
+                        NO_POST_QUANTUM_RULE,
+                        Severity.MEDIUM,
+                        hostname,
+                        Map.of(
+                                "groupsOffered", PostQuantumKeyExchangeProbe.OFFERED_GROUP_NAMES,
+                                "alertReceived", pq.alert() == null ? "unknown" : pq.alert())));
+            } else if (pq == null || pq.status() != PostQuantumKeyExchangeProbe.Status.SUPPORTED) {
+                unevaluated = Set.of(NO_POST_QUANTUM_RULE);
+            }
         }
 
         // Only evaluated when a protocol/cipher was actually captured (skipped for the weak-suite-
@@ -181,7 +213,7 @@ public final class TlsDecisionLogic {
                     Map.of("publicKeyAlgorithm", r.certPublicKeyAlgorithm(), "publicKeyBits", r.certPublicKeyBits())));
         }
 
-        return findings;
+        return new Evaluation(findings, unevaluated);
     }
 
     static boolean isWeakSignatureAlgorithm(String sigAlgName) {
@@ -371,6 +403,14 @@ public final class TlsDecisionLogic {
                                 + "its grade at A- for a server missing it - every supported connection is still "
                                 + "using an older protocol generation, with weaker default cipher/handshake choices "
                                 + "and strictly more historical attack surface than 1.3 was designed to remove."
+                    }),
+            Map.entry(NO_POST_QUANTUM_RULE,
+                    new String[] {
+                        "No post-quantum key exchange",
+                        "This host supports TLS 1.3 but rejected every hybrid post-quantum key-exchange group "
+                                + "(X25519MLKEM768, SecP256r1MLKEM768, SecP384r1MLKEM1024). Its sessions rely on "
+                                + "classical key exchange alone, so traffic recorded today could be decrypted later "
+                                + "once a large enough quantum computer exists (\"harvest now, decrypt later\")."
                     }),
             Map.entry("TLS_NO_FORWARD_SECRECY",
                     new String[] {
