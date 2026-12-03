@@ -40,19 +40,44 @@ import org.springframework.stereotype.Component;
  * <p>A source failing entirely (e.g. crt.sh's documented flakiness, or
  * subfinder's binary being unavailable) does not fail the module as long as
  * at least one other source produced results; the module only fails if
- * every configured source failed.
+ * every configured source failed. The failed sources are named in
+ * {@link #FAILED_SOURCES_KEY} so central-server does not read "this source's
+ * hostnames are missing from the run" as "those hostnames are gone".
+ *
+ * <p>Each subdomain entry carries {@link #RESOLUTION_KEY}: RESOLVED,
+ * NOT_RESOLVING (NXDOMAIN/NODATA) or UNKNOWN (no resolver answered). Only the
+ * first two are facts about the host; central-server leaves an UNKNOWN host's
+ * liveness and its stale/new findings exactly as they were.
  */
 @Component
 public class SubdomainEnumModule implements ScanModule {
 
     private static final Logger log = LoggerFactory.getLogger(SubdomainEnumModule.class);
 
+    /** rawMetadata key: names of the sources that failed this run (absent when none did). */
+    public static final String FAILED_SOURCES_KEY = "failedSources";
+
+    /** Per-subdomain-entry key: RESOLVED / NOT_RESOLVING / UNKNOWN. */
+    public static final String RESOLUTION_KEY = "resolution";
+
+    /** rawMetadata key: how many discovered hosts' A/AAAA lookups got no answer this run. */
+    static final String UNKNOWN_COUNT_KEY = "dnsUnknownHosts";
+
+    /** How many of those hosts to name in the WARN line - the entries themselves carry the full list. */
+    private static final int UNKNOWN_EXAMPLES = 10;
+
     private final List<SubdomainSource> sources;
     private final SubdomainDnsResolver dnsResolver;
 
+    @org.springframework.beans.factory.annotation.Autowired
     public SubdomainEnumModule(List<SubdomainSource> sources) {
+        this(sources, new SubdomainDnsResolver());
+    }
+
+    /** For tests: fake sources and a resolver backed by a fake DnsLookup. */
+    SubdomainEnumModule(List<SubdomainSource> sources, SubdomainDnsResolver dnsResolver) {
         this.sources = sources;
-        this.dnsResolver = new SubdomainDnsResolver();
+        this.dnsResolver = dnsResolver;
     }
 
     @Override
@@ -69,21 +94,22 @@ public class SubdomainEnumModule implements ScanModule {
     public ModuleResult execute(ScanContext context) throws ScanModuleException {
         Map<String, List<String>> perSourceResults = new LinkedHashMap<>();
         List<String> failures = new ArrayList<>();
+        List<String> failedSources = new ArrayList<>();
         for (SubdomainSource source : sources) {
             try {
                 perSourceResults.put(source.sourceName(), source.discover(context.hostname()));
             } catch (Exception e) {
                 failures.add(source.sourceName() + ": " + e.getMessage());
+                failedSources.add(source.sourceName());
                 log.warn("subdomain source {} failed for {}: {}", source.sourceName(), context.hostname(), e.getMessage());
             }
         }
-        // ExternalCliSubdomainSource-backed sources never throw (a missing/failing
-        // binary is swallowed there and reported as an empty result, so other
-        // sources aren't penalized for one tool being unavailable); only a
-        // source like CrtShSource that treats fetch failure as a hard error
-        // lands in `failures`. perSourceResults being empty means every
-        // configured source failed outright - that's the only case worth
-        // failing the whole module for.
+        // Every source throws when it could not run (crt.sh fetch error, a CLI tool that is
+        // missing, timed out or exited non-zero with no output) rather than returning an empty
+        // list - "found nothing" and "could not look" must stay apart, or a failed source's
+        // hostnames silently drop out of the run. One failed source still leaves the module
+        // useful; every source failing means there is no discovery result at all to report, so
+        // the job fails and nothing is reconciled.
         if (perSourceResults.isEmpty()) {
             throw new ScanModuleException(
                     "subdomain discovery failed for " + context.hostname() + " - every source failed: " + failures);
@@ -92,18 +118,52 @@ public class SubdomainEnumModule implements ScanModule {
         Map<String, TreeSet<String>> merged = SubdomainMerge.merge(perSourceResults);
         List<String> discovered = merged.keySet().stream().sorted().toList();
 
-        Map<String, List<String>> resolvedIps = dnsResolver.resolveAll(discovered);
+        Map<String, SubdomainDnsResolver.HostAnswer<List<String>>> resolved = dnsResolver.resolveAddresses(discovered);
 
         List<Map<String, Object>> subdomainEntries = new ArrayList<>();
+        List<String> unknownHosts = new ArrayList<>();
         for (String hostname : discovered) {
+            SubdomainDnsResolver.HostAnswer<List<String>> answer =
+                    resolved.getOrDefault(hostname, SubdomainDnsResolver.HostAnswer.unknown());
             Map<String, Object> entry = new LinkedHashMap<>();
             entry.put("hostname", hostname);
-            entry.put("ipAddresses", resolvedIps.getOrDefault(hostname, List.of()));
+            entry.put("ipAddresses", answer.isFound() ? answer.value() : List.of());
+            entry.put(RESOLUTION_KEY, resolutionOf(answer));
             entry.put("source", String.join(",", merged.get(hostname)));
             subdomainEntries.add(entry);
+            if (answer.isUnknown()) {
+                unknownHosts.add(hostname);
+            }
         }
 
-        return new ModuleResult(List.of(), Map.of("subdomains", subdomainEntries, "totalDiscovered", merged.size()));
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("subdomains", subdomainEntries);
+        metadata.put("totalDiscovered", merged.size());
+        if (!failedSources.isEmpty()) {
+            metadata.put(FAILED_SOURCES_KEY, List.copyOf(failedSources));
+        }
+        if (!unknownHosts.isEmpty()) {
+            // Every run, not once: a host whose lookups fail on every run keeps any open
+            // "no longer resolving" finding open indefinitely, and this line plus the count in the
+            // job metadata is how that gets noticed.
+            log.warn(
+                    "SUBDOMAIN_ENUM for {}: {} of {} hosts got no DNS answer (SERVFAIL/timeout) - reported as "
+                            + "UNKNOWN, their liveness and stale findings stay as they were; e.g. {}",
+                    context.hostname(),
+                    unknownHosts.size(),
+                    discovered.size(),
+                    unknownHosts.subList(0, Math.min(UNKNOWN_EXAMPLES, unknownHosts.size())));
+            metadata.put(UNKNOWN_COUNT_KEY, unknownHosts.size());
+        }
+        return new ModuleResult(List.of(), metadata);
+    }
+
+    static String resolutionOf(SubdomainDnsResolver.HostAnswer<?> answer) {
+        return switch (answer.status()) {
+            case FOUND -> "RESOLVED";
+            case ABSENT -> "NOT_RESOLVING";
+            case UNKNOWN -> "UNKNOWN";
+        };
     }
 
     /**

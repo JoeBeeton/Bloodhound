@@ -2,6 +2,7 @@ package org.freedonia.bloodhound.worker.modules.documents;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.URI;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -58,11 +59,74 @@ class DocumentLinkDecisionLogicTest {
     }
 
     @Test
-    void absoluteLink_grandparentDomainOfADeepSubdomainTarget_rejected() {
-        // Same bug, a less extreme shape: the reverse direction is bounded to peeling exactly one
-        // label, so a two-level-deep page can't reach all the way up to its grandparent domain.
+    void absoluteLink_grandparentDomainOfADeepSubdomainTarget_keptNowThatTheSuffixListDecides() {
+        // The old one-label bound existed only because, without a public suffix list, "peel any
+        // number of labels" could reach a bare TLD. RegistrableDomains knows example.com is the
+        // organisation and com the suffix, so the apex of a deep subdomain is the target's own.
         String html = "<a href=\"https://example.com/handbook.pdf\">Report</a>";
-        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://a.blog.example.com/", html)).isEmpty();
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://a.blog.example.com/", html))
+                .containsExactly("https://example.com/handbook.pdf");
+    }
+
+    @Test
+    void absoluteLink_siblingSubdomainOfTheSameOrganisation_kept() {
+        // www linking its own assets/docs subdomain: the commonest legitimate case, which the old
+        // hand-rolled same-site check rejected.
+        String html = "<a href=\"https://files.example.com/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://www.example.com/", html))
+                .containsExactly("https://files.example.com/handbook.pdf");
+    }
+
+    @Test
+    void absoluteLink_siblingUnderAMultiLabelPublicSuffix_kept() {
+        String html = "<a href=\"https://files.example.co.uk/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://www.example.co.uk/", html))
+                .containsExactly("https://files.example.co.uk/handbook.pdf");
+    }
+
+    @Test
+    void absoluteLink_anotherOrganisationUnderTheSamePublicSuffix_rejected() {
+        // co.uk is a suffix, not an organisation: other.co.uk is a different site.
+        String html = "<a href=\"https://other.co.uk/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://www.example.co.uk/", html)).isEmpty();
+    }
+
+    @Test
+    void absoluteLink_neighbourUnderAPrivateSuffix_rejected() {
+        // github.io is a private suffix: bar.github.io belongs to someone else than foo.github.io.
+        String html = "<a href=\"https://bar.github.io/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://foo.github.io/", html)).isEmpty();
+    }
+
+    @Test
+    void absoluteLink_thirdPartyFileHostLinkedFromTheCustomersPage_rejected() {
+        // Judgement call, unchanged: the link is the customer's, the host is not.
+        String html = "<a href=\"https://cdn.files-host.example.net/u/123/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://www.example.com/", html)).isEmpty();
+    }
+
+    @Test
+    void ipLiteralPage_matchesOnlyItself() {
+        String html = "<a href=\"/a.pdf\">a</a><a href=\"https://192.0.2.11/b.pdf\">b</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://192.0.2.10/", html))
+                .containsExactly("https://192.0.2.10/a.pdf");
+    }
+
+    @Test
+    void downloadRedirectPolicy_followsOnlyInScopeHttpUrls() {
+        assertThat(DocumentLinkDecisionLogic.inScope(URI.create("https://files.example.com/a.pdf"), "www.example.com")).isTrue();
+        assertThat(DocumentLinkDecisionLogic.inScope(URI.create("http://www.example.com/a.pdf"), "www.example.com")).isTrue();
+        assertThat(DocumentLinkDecisionLogic.inScope(URI.create("https://files-host.example.net/a.pdf"), "www.example.com")).isFalse();
+        assertThat(DocumentLinkDecisionLogic.inScope(URI.create("ftp://www.example.com/a.pdf"), "www.example.com")).isFalse();
+        assertThat(DocumentLinkDecisionLogic.inScope(URI.create("https://example.com.evil.example/a.pdf"), "example.com")).isFalse();
+    }
+
+    @Test
+    void relativeLinksResolveAgainstThePageTheHostsOwnChainEndedOn() {
+        // DocumentMetadataModule passes the final same-host URL, e.g. after / -> /en/.
+        String html = "<a href=\"docs/handbook.pdf\">Handbook</a>";
+        assertThat(DocumentLinkDecisionLogic.extractDocumentUrls("https://example.com/en/", html))
+                .containsExactly("https://example.com/en/docs/handbook.pdf");
     }
 
     @Test

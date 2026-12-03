@@ -98,7 +98,7 @@ class JobLifecycleServiceTest {
 
         assertThatThrownBy(() -> service.result(jobId, workerId, null, List.of(findingPayload()), Map.of(), List.of()))
                 .isInstanceOf(ResponseStatusException.class);
-        verify(resultIngestionService, never()).ingest(any(), any(), any(), any(), any());
+        verify(resultIngestionService, never()).ingest(any(), any(), any(), any(), any(), any(), any(), any());
         verify(scanJobRepository, never()).complete(any(), any(), any());
     }
 
@@ -106,14 +106,45 @@ class JobLifecycleServiceTest {
     void result_subdomainEnumModule_routedThroughSubdomainIngestion() {
         when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("SUBDOMAIN_ENUM")));
         List<FindingPayload> synthesized = List.of();
-        when(subdomainIngestionService.ingestAndSynthesizeFindings(eq(targetId), any(), any())).thenReturn(synthesized);
+        when(subdomainIngestionService.ingest(eq(targetId), any(), any()))
+                .thenReturn(new SubdomainIngestionService.Ingestion(synthesized, Set.of(), Map.of()));
         when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
 
         service.result(jobId, workerId, null, List.of(), Map.of("hostnames", List.of()), List.of());
 
-        verify(subdomainIngestionService).ingestAndSynthesizeFindings(eq(targetId), any(), any());
+        verify(subdomainIngestionService).ingest(eq(targetId), any(), any());
         verify(whoisIngestionService, never()).ingestAndSynthesizeFindings(any(), any(), any(), any());
-        verify(resultIngestionService).ingest(scanRunId, targetId, "SUBDOMAIN_ENUM", null, synthesized, null);
+        verify(resultIngestionService).ingest(scanRunId, targetId, "SUBDOMAIN_ENUM", null, synthesized, null, Set.of(), Map.of());
+    }
+
+    /**
+     * SUBDOMAIN_STALE_NOT_RESOLVING is synthesised centrally, so the hosts a run could not speak
+     * to (no DNS answer, or their discovery source failed) come from the ingestion, not the
+     * worker's metadata - they must reach the reconciler, merged with whatever the module listed.
+     */
+    @Test
+    void result_subdomainEnum_ingestionsUnevaluatedSetsReachTheReconcilerMergedWithTheModules() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("SUBDOMAIN_ENUM")));
+        when(subdomainIngestionService.ingest(eq(targetId), any(), any()))
+                .thenReturn(new SubdomainIngestionService.Ingestion(
+                        List.of(),
+                        Set.of("SUBDOMAIN_STALE_NOT_RESOLVING"),
+                        Map.of("a.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING"))));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+
+        service.result(jobId, workerId, null, List.of(), Map.of(
+                "unevaluatedRules", List.of("OTHER_RULE"),
+                "unevaluatedRulesByHost", Map.of("a.example.com", List.of("OTHER_RULE"))), List.of());
+
+        verify(resultIngestionService).ingest(
+                scanRunId,
+                targetId,
+                "SUBDOMAIN_ENUM",
+                null,
+                List.of(),
+                null,
+                Set.of("SUBDOMAIN_STALE_NOT_RESOLVING", "OTHER_RULE"),
+                Map.of("a.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING", "OTHER_RULE")));
     }
 
     @Test
@@ -139,7 +170,23 @@ class JobLifecycleServiceTest {
         service.result(jobId, workerId, null, List.of(), rawMetadata, List.of());
 
         verify(ctCheckResultService).handle(targetId, rawMetadata);
-        verify(resultIngestionService).ingest(scanRunId, targetId, "CT_CHECK", null, List.of(), null);
+        verify(resultIngestionService).ingest(scanRunId, targetId, "CT_CHECK", null, List.of(), null, Set.of(), Map.of());
+    }
+
+    /**
+     * DNS_POSTURE names the rules it could not evaluate (a lookup got no answer) in rawMetadata;
+     * they must reach reconciliation so the rules' open findings are kept rather than resolved.
+     */
+    @Test
+    void result_unevaluatedRulesInRawMetadata_passedToIngestion() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("DNS_POSTURE")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+        Map<String, Object> rawMetadata = Map.of("unevaluatedRules", List.of("DNS_DMARC_MISSING", "DNS_CAA_MISSING"));
+
+        service.result(jobId, workerId, null, List.of(), rawMetadata, List.of());
+
+        verify(resultIngestionService).ingest(
+                scanRunId, targetId, "DNS_POSTURE", null, List.of(), null, Set.of("DNS_DMARC_MISSING", "DNS_CAA_MISSING"), Map.of());
     }
 
     @Test
@@ -163,7 +210,7 @@ class JobLifecycleServiceTest {
         service.result(jobId, workerId, null, List.of(payload), rawMetadata, List.of());
 
         verify(typosquatIngestionService).ingest(targetId, rawMetadata);
-        verify(resultIngestionService).ingest(scanRunId, targetId, "TYPOSQUAT_MONITOR", null, List.of(payload), null);
+        verify(resultIngestionService).ingest(scanRunId, targetId, "TYPOSQUAT_MONITOR", null, List.of(payload), null, Set.of(), Map.of());
     }
 
     @Test
@@ -174,7 +221,7 @@ class JobLifecycleServiceTest {
 
         service.result(jobId, workerId, null, List.of(payload), Map.of(), List.of());
 
-        verify(resultIngestionService).ingest(scanRunId, targetId, "HTTP_HEADERS", null, List.of(payload), null);
+        verify(resultIngestionService).ingest(scanRunId, targetId, "HTTP_HEADERS", null, List.of(payload), null, Set.of(), Map.of());
     }
 
     @Test
@@ -191,7 +238,29 @@ class JobLifecycleServiceTest {
                 List.of());
 
         verify(resultIngestionService)
-                .ingest(scanRunId, targetId, "TLS_ANALYSIS", null, List.of(), Set.of("example.com", "api.example.com"));
+                .ingest(scanRunId, targetId, "TLS_ANALYSIS", null, List.of(), Set.of("example.com", "api.example.com"), Set.of(), Map.of());
+    }
+
+    /** HTTP_HEADERS scopes "could not evaluate" to the host whose response was a 503/WAF challenge. */
+    @Test
+    void result_unevaluatedRulesByHost_passedToIngestion() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("HTTP_HEADERS")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+        Map<String, Object> rawMetadata = Map.of(
+                "hostsCovered", List.of("example.com", "api.example.com"),
+                "unevaluatedRulesByHost", Map.of("api.example.com", List.of("HEADER_CSP_MISSING")));
+
+        service.result(jobId, workerId, null, List.of(), rawMetadata, List.of());
+
+        verify(resultIngestionService).ingest(
+                scanRunId,
+                targetId,
+                "HTTP_HEADERS",
+                null,
+                List.of(),
+                Set.of("example.com", "api.example.com"),
+                Set.of(),
+                Map.of("api.example.com", Set.of("HEADER_CSP_MISSING")));
     }
 
     private FindingPayload findingPayload() {

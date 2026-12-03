@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
@@ -27,7 +28,18 @@ import org.freedonia.bloodhound.common.net.ScanUserAgent;
  */
 class CloudBucketChecker {
 
-    record Result(CloudBucketDecisionLogic.Provider provider, String checkUrl, boolean publiclyListable) {}
+    /**
+     * @param inconclusive the CNAME points at a known bucket provider but the listing fetch got no
+     *     response (or overran its wait) - not "checked, not listable"; the caller keeps an open
+     *     EXPOSURE_CLOUD_BUCKET_PUBLIC_LISTING open. provider/checkUrl may be null when the check
+     *     overran before reporting them
+     */
+    record Result(
+            CloudBucketDecisionLogic.Provider provider, String checkUrl, boolean publiclyListable, boolean inconclusive) {
+        Result(CloudBucketDecisionLogic.Provider provider, String checkUrl, boolean publiclyListable) {
+            this(provider, checkUrl, publiclyListable, false);
+        }
+    }
 
     private static final int POOL_SIZE = 10;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -41,6 +53,18 @@ class CloudBucketChecker {
     private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(25);
 
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+
+    /** check URL -> response, or null when the fetch got no response at all. */
+    private final Function<String, CappedResponse> fetcher;
+
+    CloudBucketChecker() {
+        this.fetcher = this::get;
+    }
+
+    /** For tests: a fake fetch instead of a live GET. */
+    CloudBucketChecker(Function<String, CappedResponse> fetcher) {
+        this.fetcher = fetcher;
+    }
 
     Map<String, Result> checkAll(Map<String, String> hostnameToCname) {
         if (hostnameToCname.isEmpty()) {
@@ -56,10 +80,10 @@ class CloudBucketChecker {
             for (Map.Entry<String, Future<Optional<Result>>> entry : futures.entrySet()) {
                 try {
                     entry.getValue().get(30, TimeUnit.SECONDS).ifPresent(r -> results.put(entry.getKey(), r));
-                } catch (Exception ignored) {
-                    // Treated as "no bucket exposure found" for this host - same tolerant
-                    // philosophy as DanglingCnameChecker: one host's check timing out
-                    // shouldn't be reported as a false positive or fail the whole batch.
+                } catch (Exception e) {
+                    // Overran its wait or threw: never a false positive, never fails the batch,
+                    // but also not "checked, not listable" - see Result#inconclusive.
+                    results.put(entry.getKey(), new Result(null, null, false, true));
                 }
             }
             return results;
@@ -73,15 +97,15 @@ class CloudBucketChecker {
         if (match.isEmpty()) {
             return Optional.empty();
         }
-        CappedResponse response = get(match.get().checkUrl());
+        CappedResponse response = fetcher.apply(match.get().checkUrl());
         if (response == null) {
-            return Optional.empty();
+            return Optional.of(new Result(match.get().provider(), match.get().checkUrl(), false, true));
         }
         boolean listable = CloudBucketDecisionLogic.isPubliclyListable(response.statusCode(), response.body());
         return Optional.of(new Result(match.get().provider(), match.get().checkUrl(), listable));
     }
 
-    private record CappedResponse(int statusCode, String body) {}
+    record CappedResponse(int statusCode, String body) {}
 
     /** A bucket-listing response only needs enough to see whether it looks like a directory listing - not the full (potentially huge, for a truly public bucket) object list. */
     private static final int BODY_CHAR_CAP = 300_000;

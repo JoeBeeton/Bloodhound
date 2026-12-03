@@ -55,12 +55,31 @@ class BotnetCorrelationSchedulerTest {
 
         assertThat(finding.ruleId()).isEqualTo("NETWORK_IP_KNOWN_BOTNET_C2");
         assertThat(finding.severity()).isEqualTo("CRITICAL");
-        assertThat(finding.affectedAsset()).isEqualTo("app.example.com");
+        assertThat(finding.affectedAsset()).isEqualTo("app.example.com (1.2.3.4)");
         assertThat(finding.evidence())
                 .containsEntry("ipAddress", "1.2.3.4")
                 .containsEntry("malware", "QakBot")
                 .containsEntry("firstSeenAsC2", "2025-12-30")
                 .containsEntry("source", "abuse.ch Feodo Tracker");
+    }
+
+    /** Was: the bare hostname, so a host with two listed IPs (multi-A, or v4 plus v6) kept one finding. */
+    @Test
+    void hostResolvingToTwoListedIps_bothFindingsSurviveReconciliation() {
+        FindingPayload v4 = scheduler.toFinding(
+                new TargetIpRepository.Candidate(TARGET_ID, "app.example.com", "192.0.2.10"),
+                new BotnetIpEntry("192.0.2.10", "QakBot", null));
+        FindingPayload v6 = scheduler.toFinding(
+                new TargetIpRepository.Candidate(TARGET_ID, "app.example.com", "2001:db8::10"),
+                new BotnetIpEntry("2001:db8::10", "Emotet", null));
+
+        var plan = org.freedonia.bloodhound.server.findings.FindingReconciler.reconcile(List.of(), List.of(v4, v6));
+
+        assertThat(plan.collisions()).isEmpty();
+        assertThat(plan.toInsert()).extracting(FindingPayload::affectedAsset)
+                .containsExactly("app.example.com (192.0.2.10)", "app.example.com (2001:db8::10)");
+        // Still joins the host's other findings in the compound engine.
+        assertThat(org.freedonia.bloodhound.server.compound.AssetHostKey.host(v6.affectedAsset())).isEqualTo("app.example.com");
     }
 
     @Test

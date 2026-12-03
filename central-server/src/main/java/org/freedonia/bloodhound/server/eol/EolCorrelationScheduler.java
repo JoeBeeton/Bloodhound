@@ -8,12 +8,17 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
+import org.freedonia.bloodhound.server.findings.FindingRepository;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
+import org.freedonia.bloodhound.server.findings.StaleSynthesizedFindings;
+import org.freedonia.bloodhound.server.findings.TechFindingAssets;
 import org.freedonia.bloodhound.server.jobqueue.ScanJobRepository;
 import org.freedonia.bloodhound.server.jobqueue.ScanRun;
 import org.freedonia.bloodhound.server.jobqueue.ScanRunRepository;
@@ -59,6 +64,7 @@ public class EolCorrelationScheduler {
     private final ScanJobRepository scanJobRepository;
     private final ScanRunService scanRunService;
     private final ResultIngestionService resultIngestionService;
+    private final FindingRepository findingRepository;
 
     public EolCorrelationScheduler(
             EndOfLifeClient endOfLifeClient,
@@ -66,7 +72,9 @@ public class EolCorrelationScheduler {
             ScanRunRepository scanRunRepository,
             ScanJobRepository scanJobRepository,
             ScanRunService scanRunService,
-            ResultIngestionService resultIngestionService) {
+            ResultIngestionService resultIngestionService,
+            FindingRepository findingRepository) {
+        this.findingRepository = findingRepository;
         this.endOfLifeClient = endOfLifeClient;
         this.cacheRepository = cacheRepository;
         this.scanRunRepository = scanRunRepository;
@@ -112,11 +120,8 @@ public class EolCorrelationScheduler {
 
     void synthesizeFindings() {
         List<EolCandidate> candidates = cacheRepository.findEolCandidates(EolProductSlugMapper.knownTechnologyNames());
-        if (candidates.isEmpty()) {
-            return;
-        }
-        Map<String, List<EolRelease>> releasesByProduct = cacheRepository.findAllReleases();
-        Map<String, Instant> fetchedAtByProduct = cacheRepository.fetchedAtByProduct();
+        Map<String, List<EolRelease>> releasesByProduct = candidates.isEmpty() ? Map.of() : cacheRepository.findAllReleases();
+        Map<String, Instant> fetchedAtByProduct = candidates.isEmpty() ? Map.of() : cacheRepository.fetchedAtByProduct();
 
         Map<UUID, List<FindingPayload>> byTarget = new LinkedHashMap<>();
         Map<UUID, Instant> newestRelevantFetchByTarget = new HashMap<>();
@@ -140,20 +145,36 @@ public class EolCorrelationScheduler {
                         candidate.targetId(), fetchedAt, (a, b) -> a.isAfter(b) ? a : b);
             }
         }
+        byTarget.replaceAll((targetId, findings) -> TechFindingAssets.disambiguateVersions(findings));
+        // Same gap as the CVE scheduler (see StaleSynthesizedFindings): a TECH_EOL_* finding whose
+        // fingerprint is gone used to stay open until an unrelated endoflife.date refresh, or
+        // forever for a target with no candidate left.
+        //
+        // A candidate whose product has no cached releases produces nothing, so its open finding
+        // counts as stale and resolves. That only happens after replaceForProduct stored an empty
+        // release list for the product (endoflife.date returned none, or nothing parseable); the
+        // old code resolved those findings too, at the target's next synthesis - this is sooner.
+        Set<UUID> stale = StaleSynthesizedFindings.targetsWithStaleOpenFindings(
+                findingRepository.findOpenKeysByModuleForActiveTargets(MODULE_TYPE), byTarget);
+        Set<UUID> targets = new LinkedHashSet<>(byTarget.keySet());
+        targets.addAll(stale);
 
-        for (Map.Entry<UUID, List<FindingPayload>> entry : byTarget.entrySet()) {
-            UUID targetId = entry.getKey();
-            Instant newestFetch = newestRelevantFetchByTarget.get(targetId);
-            Instant lastSynthesizedAt = scanRunRepository.findLastStartedAt(targetId, "EOL_CORRELATION").orElse(null);
-            if (newestFetch != null && lastSynthesizedAt != null && !newestFetch.isAfter(lastSynthesizedAt)) {
-                continue;
+        for (UUID targetId : targets) {
+            if (!stale.contains(targetId)) {
+                Instant newestFetch = newestRelevantFetchByTarget.get(targetId);
+                Instant lastSynthesizedAt = scanRunRepository.findLastStartedAt(targetId, MODULE_TYPE).orElse(null);
+                if (newestFetch != null && lastSynthesizedAt != null && !newestFetch.isAfter(lastSynthesizedAt)) {
+                    continue;
+                }
             }
-            ScanRun run = scanRunRepository.insert(targetId, "EOL_CORRELATION", null);
-            scanJobRepository.insertComplete(run.id(), targetId, "EOL_CORRELATION");
-            resultIngestionService.ingest(run.id(), targetId, "EOL_CORRELATION", null, entry.getValue());
+            ScanRun run = scanRunRepository.insert(targetId, MODULE_TYPE, null);
+            scanJobRepository.insertComplete(run.id(), targetId, MODULE_TYPE);
+            resultIngestionService.ingest(run.id(), targetId, MODULE_TYPE, null, byTarget.getOrDefault(targetId, List.of()));
             scanRunService.checkAndCompleteRun(run.id());
         }
     }
+
+    private static final String MODULE_TYPE = "EOL_CORRELATION";
 
     /** Package-private rather than private so this is directly unit-testable without mocking repositories - same reasoning as VulnerabilityCorrelationScheduler#toFindings. At most one finding per candidate: a release is either already EOL, approaching EOL within the window, or neither - never both. */
     List<FindingPayload> toFindings(EolCandidate candidate, EolRelease release) {
@@ -172,7 +193,7 @@ public class EolCorrelationScheduler {
                             + (release.eolFrom() != null ? " (as of " + release.eolFrom() + ")" : "")
                             + " and receives no further security patches from its vendor, even for "
                             + "vulnerabilities not yet discovered.",
-                    candidate.hostname(),
+                    TechFindingAssets.of(candidate.hostname(), candidate.technologyName()),
                     evidence));
         }
         if (release.eolFrom() != null) {
@@ -189,7 +210,7 @@ public class EolCorrelationScheduler {
                                 + candidate.technologyName() + " running on this host reaches end-of-life on "
                                 + release.eolFrom() + " (" + daysUntilEol + " day(s) from now) - plan an upgrade "
                                 + "before then to avoid running unpatched software.",
-                        candidate.hostname(),
+                        TechFindingAssets.of(candidate.hostname(), candidate.technologyName()),
                         evidence));
             }
         }

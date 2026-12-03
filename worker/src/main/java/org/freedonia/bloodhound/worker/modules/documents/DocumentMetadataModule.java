@@ -61,13 +61,14 @@ public class DocumentMetadataModule implements ScanModule {
     }
 
     private List<RawFinding> scanOneHost(String hostname) throws ScanModuleException {
-        String homepageUrl = "https://" + hostname + "/";
-        String html = fetcher.fetchHomepage(hostname);
-        List<String> documentUrls = DocumentLinkDecisionLogic.extractDocumentUrls(homepageUrl, html);
+        // The URL the host's own (same-host) chain ended on, not a hard-coded https://host/: a
+        // relative link on http://host/ or on https://host/en/ resolves against that page.
+        DocumentFetcher.Homepage homepage = fetcher.fetchHomepage(hostname);
+        List<String> documentUrls = DocumentLinkDecisionLogic.extractDocumentUrls(homepage.url(), homepage.html());
 
         List<RawFinding> findings = new ArrayList<>();
         for (String documentUrl : documentUrls) {
-            byte[] bytes = fetcher.fetchDocument(documentUrl);
+            byte[] bytes = fetcher.fetchDocument(documentUrl, hostname);
             if (bytes == null) {
                 continue;
             }

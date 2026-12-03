@@ -148,6 +148,60 @@ class SafeHttpGetTest {
         assertEquals("yes", result.allHopHeaders().get("x-final-only"));
     }
 
+    private static final java.util.function.Predicate<java.net.URI> SAME_HOST_8888 =
+            next -> "8.8.8.8".equals(next.getHost());
+
+    @Test
+    void getFollowingOnly_stopsAtTheFirstRedirectThePolicyDeclines_withoutRequestingIt() throws Exception {
+        HttpClient client = mock(HttpClient.class);
+        HttpResponse<String> sameHost = response(
+                301, Map.of("location", List.of("/en/"), "set-cookie", List.of("a=1", "b=2")));
+        HttpResponse<String> offHost = response(302, Map.of("location", List.of("https://1.1.1.1/login")));
+        doReturn(done(sameHost), done(offHost)).when(client).sendAsync(any(HttpRequest.class), any());
+
+        SafeHttpGet.HopChain<String> chain = SafeHttpGet.getFollowingOnly(
+                client, "https://8.8.8.8/", Duration.ofSeconds(5), TOTAL, "test-agent",
+                HttpResponse.BodyHandlers.ofString(), 5, SAME_HOST_8888);
+
+        assertEquals(2, chain.hops().size());
+        assertEquals("https://8.8.8.8/en/", chain.hops().get(1).uri().toString());
+        assertEquals(List.of("a=1", "b=2"), chain.hops().get(0).headers().allValues("set-cookie"));
+        assertEquals(302, chain.lastResponse().statusCode());
+        assertEquals("https://1.1.1.1/login", chain.unfollowedRedirect().toString());
+        org.mockito.Mockito.verify(client, org.mockito.Mockito.times(2)).sendAsync(any(HttpRequest.class), any());
+    }
+
+    /** {@link SafeHttpGet#get} throws here; for a caller describing the host, a same-host loop is an answer. */
+    @Test
+    void getFollowingOnly_exhaustedBudget_returnsTheChainInsteadOfThrowing() throws Exception {
+        HttpClient client = mock(HttpClient.class);
+        HttpResponse<String> loop = response(302, Map.of("location", List.of("https://8.8.8.8/loop")));
+        doReturn(done(loop)).when(client).sendAsync(any(HttpRequest.class), any());
+
+        SafeHttpGet.HopChain<String> chain = SafeHttpGet.getFollowingOnly(
+                client, "https://8.8.8.8/", Duration.ofSeconds(5), TOTAL, "test-agent",
+                HttpResponse.BodyHandlers.ofString(), 2, SAME_HOST_8888);
+
+        assertEquals(3, chain.hops().size());
+        assertTrue(chain.redirectLimitReached());
+        assertEquals(null, chain.unfollowedRedirect());
+    }
+
+    /** The policy only narrows what is followed: an accepted hop still gets the SSRF check. */
+    @Test
+    void getFollowingOnly_acceptedHopToUnsafeHost_stillRefused() {
+        HttpClient client = mock(HttpClient.class);
+        HttpResponse<String> redirect = response(302, Map.of("location", List.of("http://127.0.0.1/internal")));
+        doReturn(done(redirect)).when(client).sendAsync(any(HttpRequest.class), any());
+
+        IOException e = assertThrows(
+                IOException.class,
+                () -> SafeHttpGet.getFollowingOnly(
+                        client, "https://8.8.8.8/", Duration.ofSeconds(5), TOTAL, "test-agent",
+                        HttpResponse.BodyHandlers.ofString(), 5, next -> true));
+        assertTrue(e.getMessage().contains("private/loopback/reserved"));
+    }
+
     @Test
     void readCappedBytes_underTheCap_returnsEverything() throws Exception {
         byte[] data = {1, 2, 3, 4, 5};

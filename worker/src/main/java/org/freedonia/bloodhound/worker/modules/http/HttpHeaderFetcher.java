@@ -8,13 +8,12 @@ import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Map;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
+import org.freedonia.bloodhound.worker.modules.common.OwnResponse;
 
 /**
  * Fetch side of the HTTP header check: a single plain GET, no different from
@@ -24,7 +23,8 @@ import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
  * Redirects are followed manually via SafeHttpGet (SSRF guard: each hop's
  * resolved address is checked before it's requested) rather than the JDK's
  * built-in Redirect.NORMAL, which would happily follow a target's redirect
- * to an internal address with no validation at all.
+ * to an internal address with no validation at all - and, for the main fetch,
+ * only while they stay on the scanned host (see {@link #get}).
  */
 public class HttpHeaderFetcher {
 
@@ -91,10 +91,10 @@ public class HttpHeaderFetcher {
     public FetchResult fetch(String hostname, String rootDomain) throws ScanModuleException {
         FetchResult.PlainHttpProbe plainHttp = probePlainHttp(hostname);
         try {
-            return toResult(true, hostname, rootDomain, get("https://" + hostname + "/"), plainHttp);
+            return toResult(true, hostname, rootDomain, get("https://" + hostname + "/", hostname), plainHttp);
         } catch (Exception httpsFailure) {
             try {
-                return toResult(false, hostname, rootDomain, get("http://" + hostname + "/"), plainHttp);
+                return toResult(false, hostname, rootDomain, get("http://" + hostname + "/", hostname), plainHttp);
             } catch (Exception httpFailure) {
                 throw new ScanModuleException("failed to reach " + hostname + " over HTTPS or HTTP", httpFailure);
             }
@@ -238,33 +238,38 @@ public class HttpHeaderFetcher {
         return null;
     }
 
-    private HttpResponse<Void> get(String url) throws IOException, InterruptedException {
-        return SafeHttpGet.get(
+    /**
+     * The main fetch follows redirects only while they stay on {@code hostname} (see
+     * {@link OwnResponse#sameHost}) and records every response it gets; the first redirect to another host
+     * ends it unrequested. It used to follow up to five redirects anywhere and hand the parser only
+     * the final page, so a host that 301s to {@code www} or to a third-party login page was graded,
+     * cookies included, as that page. Which recorded response is graded is ResponseGrading's call.
+     */
+    private SafeHttpGet.HopChain<Void> get(String url, String hostname) throws IOException, InterruptedException {
+        return SafeHttpGet.getFollowingOnly(
                 client,
                 url,
                 Duration.ofSeconds(8),
                 TOTAL_DEADLINE,
                 ScanUserAgent.VALUE,
                 HttpResponse.BodyHandlers.discarding(),
-                MAX_REDIRECTS);
+                MAX_REDIRECTS,
+                next -> OwnResponse.sameHost(next, hostname));
     }
 
     private FetchResult toResult(
             boolean https,
             String hostname,
             String rootDomain,
-            HttpResponse<Void> response,
+            SafeHttpGet.HopChain<Void> mainFetch,
             FetchResult.PlainHttpProbe plainHttp) {
-        Map<String, String> headers = new LinkedHashMap<>();
-        response.headers().map().forEach((name, values) -> {
-            if (!values.isEmpty()) {
-                headers.put(name.toLowerCase(), values.get(0));
-            }
-        });
+        List<FetchResult.Response> chain = mainFetch.hops().stream()
+                .map(hop -> new FetchResult.Response(hop.uri().toString(), hop.status(), hop.headers().map()))
+                .toList();
+        String offHostRedirect = mainFetch.unfollowedRedirect() == null ? null : mainFetch.unfollowedRedirect().toString();
         FetchResult.CorsProbe cors = probeCors(https, hostname);
         FetchResult.TraceProbe trace = probeTraceMethod(https, hostname);
         FetchResult.OpenRedirectProbe openRedirect = probeOpenRedirect(https, hostname, rootDomain);
-        return new FetchResult(
-                https, headers, response.headers().allValues("set-cookie"), plainHttp, cors, trace, openRedirect);
+        return new FetchResult(https, chain, offHostRedirect, plainHttp, cors, trace, openRedirect);
     }
 }

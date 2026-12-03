@@ -43,7 +43,8 @@ public final class ZapAlertParser {
                     text(node, "url"),
                     text(node, "param"),
                     text(node, "evidence"),
-                    text(node, "other")));
+                    text(node, "other"),
+                    text(node, "alertRef")));
         }
         return alerts;
     }

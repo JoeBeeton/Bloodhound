@@ -117,7 +117,7 @@ public class McpReadTools {
                     String severity,
             @McpToolParam(description = "Comma-separated categories", required = false) String category,
             @McpToolParam(description = "Finding status - defaults to OPEN", required = false) String status,
-            @McpToolParam(description = "Exact affected-asset filter", required = false) String affectedAsset,
+            @McpToolParam(description = "Affected-asset filter: exact match, plus that asset's labelled findings (e.g. \"app.example.com\" also returns \"app.example.com (nginx)\")", required = false) String affectedAsset,
             @McpToolParam(description = "Max rows to return (default 200, capped at 500)", required = false) Integer limit,
             @McpToolParam(description = "Offset for pagination", required = false) Integer offset) {
         requireOwnedTarget(targetId);

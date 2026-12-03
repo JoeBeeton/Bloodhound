@@ -13,6 +13,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
@@ -27,7 +28,17 @@ import org.freedonia.bloodhound.common.net.ScanUserAgent;
  */
 class DanglingCnameChecker {
 
-    record Result(String cnameTarget, boolean confirmedDangling, String matchedService) {}
+    /**
+     * @param inconclusive the CNAME matched a takeover-prone provider but the confirmation fetch
+     *     got no response at all (or the check overran its wait) - "not confirmed dangling" is
+     *     then not a finding that was checked and is gone, and the caller must leave an open
+     *     SUBDOMAIN_DANGLING_CNAME alone rather than resolve it
+     */
+    record Result(String cnameTarget, boolean confirmedDangling, String matchedService, boolean inconclusive) {
+        Result(String cnameTarget, boolean confirmedDangling, String matchedService) {
+            this(cnameTarget, confirmedDangling, matchedService, false);
+        }
+    }
 
     private static final int POOL_SIZE = 10;
     private static final Duration TIMEOUT = Duration.ofSeconds(10);
@@ -41,6 +52,18 @@ class DanglingCnameChecker {
     private static final Duration TOTAL_DEADLINE = Duration.ofSeconds(25);
 
     private final HttpClient client = HttpClient.newBuilder().connectTimeout(TIMEOUT).build();
+
+    /** hostname -> page body, or null when neither https nor http answered. */
+    private final Function<String, String> bodyFetcher;
+
+    DanglingCnameChecker() {
+        this.bodyFetcher = this::fetchBody;
+    }
+
+    /** For tests: a fake fetch instead of a live GET. */
+    DanglingCnameChecker(Function<String, String> bodyFetcher) {
+        this.bodyFetcher = bodyFetcher;
+    }
 
     Map<String, Result> checkAll(Map<String, String> hostnameToCname) {
         if (hostnameToCname.isEmpty()) {
@@ -57,7 +80,8 @@ class DanglingCnameChecker {
                 try {
                     results.put(entry.getKey(), entry.getValue().get(30, TimeUnit.SECONDS));
                 } catch (Exception e) {
-                    results.put(entry.getKey(), new Result(hostnameToCname.get(entry.getKey()), false, null));
+                    // Overran its wait or threw: nothing learned about this host this run.
+                    results.put(entry.getKey(), new Result(hostnameToCname.get(entry.getKey()), false, null, true));
                 }
             }
             return results;
@@ -72,9 +96,12 @@ class DanglingCnameChecker {
         if (match.isEmpty()) {
             return new Result(cnameTarget, false, null);
         }
-        String body = fetchBody(hostname);
+        String body = bodyFetcher.apply(hostname);
+        if (body == null) {
+            return new Result(cnameTarget, false, match.get().serviceName(), true);
+        }
         boolean unclaimed = DanglingCnameDecisionLogic.isUnclaimed(match.get(), body);
-        return new Result(cnameTarget, unclaimed, match.get().serviceName());
+        return new Result(cnameTarget, unclaimed, match.get().serviceName(), false);
     }
 
     private String fetchBody(String hostname) {

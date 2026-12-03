@@ -3,8 +3,9 @@ package org.freedonia.bloodhound.worker.modules.exposure;
 import java.util.List;
 
 /**
- * One entry in the exposure-probe catalog. {@code paths} are tried in order,
- * first 200 response wins. {@code altPort} null means the default 443
+ * One entry in the exposure-probe catalog. {@code paths} are tried in order
+ * until one answers with the rule's own positive signature (see
+ * ExposedPathDecisionLogic#firstPositive) - a 200 alone does not end the search. {@code altPort} null means the default 443
  * (HTTPS, falling back to 80/HTTP on connection failure); non-null means an
  * alt-port probe on that specific non-standard port (Docker/Elasticsearch/
  * Consul/Grafana/Mongo Express/Traefik all serve plain HTTP on their alt

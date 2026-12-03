@@ -5,9 +5,11 @@ import java.io.InputStream;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.util.List;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
+import org.freedonia.bloodhound.worker.modules.common.OwnResponse;
 
 /**
  * Fetch side of tech-stack fingerprinting: a single plain GET, same shape as
@@ -17,12 +19,16 @@ import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
  * against are not adversarially huge, and every other module in this project
  * uses the same timeout-based bounding rather than a custom size-limited body
  * subscriber. Redirects are followed manually via SafeHttpGet (SSRF guard:
- * see HttpHeaderFetcher's javadoc for why Redirect.NORMAL is not safe here) -
- * specifically {@link SafeHttpGet#getWithRedirectChainHeaders}, not the
- * plain {@code get}, since a redirect hop's own headers can themselves be a
- * real fingerprinting signal (confirmed live: WordPress's canonical-URL
- * redirect sets {@code X-Redirect-By: WordPress} on the 301 itself, never
- * repeated anywhere in the final page).
+ * see HttpHeaderFetcher's javadoc for why Redirect.NORMAL is not safe here),
+ * and - like HttpHeaderFetcher's main fetch - only while they stay on the
+ * scanned hostname ({@link OwnResponse#sameHost}). The first off-host redirect
+ * ends the chain unrequested and is reported as {@code redirectsTo}: what this
+ * host runs is what it served itself, never what the site it sends visitors to
+ * runs (see {@link TechFetchResult#fromOwnChain}). Every hop's own headers are
+ * still kept, since a redirect hop's headers can be a real fingerprinting signal
+ * (confirmed live: WordPress's canonical-URL redirect sets
+ * {@code X-Redirect-By: WordPress} on the 301 itself, never repeated anywhere in
+ * the final page).
  */
 public class TechFetcher {
 
@@ -44,10 +50,10 @@ public class TechFetcher {
 
     public TechFetchResult fetch(String hostname) throws ScanModuleException {
         try {
-            return toResult(get("https://" + hostname + "/"));
+            return fetchOwn("https://" + hostname + "/", hostname);
         } catch (Exception httpsFailure) {
             try {
-                return toResult(get("http://" + hostname + "/"));
+                return fetchOwn("http://" + hostname + "/", hostname);
             } catch (Exception httpFailure) {
                 throw new ScanModuleException("failed to reach " + hostname + " over HTTPS or HTTP", httpFailure);
             }
@@ -74,35 +80,55 @@ public class TechFetcher {
      */
     public String fetchWpJson(String hostname) {
         try {
-            return SafeHttpGet.readCappedUtf8(get("https://" + hostname + "/wp-json/").response().body(), BODY_CHAR_CAP);
+            return wpJson("https://" + hostname + "/wp-json/", hostname);
         } catch (Exception httpsFailure) {
             try {
-                return SafeHttpGet.readCappedUtf8(get("http://" + hostname + "/wp-json/").response().body(), BODY_CHAR_CAP);
+                return wpJson("http://" + hostname + "/wp-json/", hostname);
             } catch (Exception httpFailure) {
                 return null;
             }
         }
     }
 
+    /**
+     * Same-host redirects only, and only a 200 is read: {@code /wp-json/} redirecting to another
+     * host (the apex's REST API living on {@code www}, or a site moved elsewhere) used to be
+     * followed and the destination's plugin list attributed to this host.
+     */
+    private String wpJson(String url, String hostname) throws IOException, InterruptedException {
+        SafeHttpGet.HopChain<InputStream> chain = get(url, hostname);
+        InputStream body = chain.lastResponse().body();
+        if (chain.lastResponse().statusCode() != 200) {
+            body.close();
+            return null;
+        }
+        return SafeHttpGet.readCappedUtf8(body, BODY_CHAR_CAP);
+    }
+
     // ofInputStream(), not ofString(): a security review found ofString() buffers the ENTIRE
     // response into memory before BODY_CHAR_CAP's truncation below ever runs - a scanned target
     // (attacker-influenceable by definition) could stream gigabytes within the request timeout
-    // and exhaust the shared worker JVM's heap. SafeHttpGet.readCappedUtf8 (called in toResult)
-    // is what actually bounds memory now; BODY_CHAR_CAP is passed straight through to it.
-    private SafeHttpGet.RedirectChainResult<InputStream> get(String url) throws IOException, InterruptedException {
-        return SafeHttpGet.getWithRedirectChainHeaders(
+    // and exhaust the shared worker JVM's heap. SafeHttpGet.readCappedUtf8 is what actually
+    // bounds memory now; BODY_CHAR_CAP is passed straight through to it.
+    private SafeHttpGet.HopChain<InputStream> get(String url, String hostname) throws IOException, InterruptedException {
+        return SafeHttpGet.getFollowingOnly(
                 client,
                 url,
                 Duration.ofSeconds(8),
                 TOTAL_DEADLINE,
                 ScanUserAgent.VALUE,
                 HttpResponse.BodyHandlers.ofInputStream(),
-                MAX_REDIRECTS);
+                MAX_REDIRECTS,
+                next -> OwnResponse.sameHost(next, hostname));
     }
 
-    private TechFetchResult toResult(SafeHttpGet.RedirectChainResult<InputStream> result) throws IOException {
-        HttpResponse<InputStream> response = result.response();
-        String body = SafeHttpGet.readCappedUtf8(response.body(), BODY_CHAR_CAP);
-        return new TechFetchResult(result.allHopHeaders(), response.headers().allValues("set-cookie"), body);
+    private TechFetchResult fetchOwn(String url, String hostname) throws IOException, InterruptedException {
+        SafeHttpGet.HopChain<InputStream> chain = get(url, hostname);
+        String body = SafeHttpGet.readCappedUtf8(chain.lastResponse().body(), BODY_CHAR_CAP);
+        List<TechFetchResult.Hop> hops = chain.hops().stream()
+                .map(hop -> new TechFetchResult.Hop(hop.uri().toString(), hop.status(), hop.headers().map()))
+                .toList();
+        return TechFetchResult.fromOwnChain(
+                hops, body, chain.unfollowedRedirect() == null ? null : chain.unfollowedRedirect().toString());
     }
 }

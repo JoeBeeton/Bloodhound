@@ -33,6 +33,13 @@ central-server, worker, webui-backend (JVM dependencies)
     Copyright jsonwebtoken.io
     https://github.com/jwtk/jjwt
 
+  Guava (com.google.guava:guava)                        Apache License 2.0
+    Copyright The Guava Authors.
+    https://github.com/google/guava
+    Includes a compiled copy of the Public Suffix List,  Mozilla Public License 2.0
+    used unmodified by RegistrableDomains.
+    https://publicsuffix.org
+
   dnsjava                                               BSD 3-Clause License
     Copyright the dnsjava project.
     https://github.com/dnsjava/dnsjava

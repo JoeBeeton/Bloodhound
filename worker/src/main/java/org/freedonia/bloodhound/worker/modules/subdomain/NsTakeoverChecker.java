@@ -10,6 +10,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.function.BiFunction;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.xbill.DNS.DClass;
 import org.xbill.DNS.Message;
@@ -41,10 +42,32 @@ import org.xbill.DNS.Type;
  */
 class NsTakeoverChecker {
 
-    record Result(boolean confirmedTakeover, String provider, String nameserver) {}
+    /**
+     * @param inconclusive no takeover confirmed, but at least one provider-matched nameserver gave
+     *     no response to the direct SOA query (timeout, network error, its own name did not
+     *     resolve) or the check overran its wait - so "not confirmed" is not "checked, healthy",
+     *     and the caller keeps an open SUBDOMAIN_NS_DELEGATION_TAKEOVER open
+     */
+    record Result(boolean confirmedTakeover, String provider, String nameserver, boolean inconclusive) {
+        Result(boolean confirmedTakeover, String provider, String nameserver) {
+            this(confirmedTakeover, provider, nameserver, false);
+        }
+    }
 
     private static final int POOL_SIZE = 10;
     private static final Duration TIMEOUT = Duration.ofSeconds(8);
+
+    /** (hostname, nameserver) -> TRUE answered, FALSE refused (lame), null no answer. */
+    private final BiFunction<String, String, Boolean> probe;
+
+    NsTakeoverChecker() {
+        this.probe = this::respondsAuthoritatively;
+    }
+
+    /** For tests: a fake direct-to-nameserver probe. */
+    NsTakeoverChecker(BiFunction<String, String, Boolean> probe) {
+        this.probe = probe;
+    }
 
     Map<String, Result> checkAll(Map<String, List<String>> hostnameToNameservers) {
         if (hostnameToNameservers.isEmpty()) {
@@ -60,9 +83,10 @@ class NsTakeoverChecker {
             for (Map.Entry<String, Future<Result>> entry : futures.entrySet()) {
                 try {
                     results.put(entry.getKey(), entry.getValue().get(30, TimeUnit.SECONDS));
-                } catch (Exception ignored) {
-                    // One host's checks timing out shouldn't be reported as a false positive or
-                    // fail the whole batch - same tolerant philosophy as the other subdomain checkers.
+                } catch (Exception e) {
+                    // One host's checks timing out is never a false positive and never fails the
+                    // batch - but it is not "checked, healthy" either, see Result#inconclusive.
+                    results.put(entry.getKey(), new Result(false, null, null, true));
                 }
             }
             return results;
@@ -72,13 +96,21 @@ class NsTakeoverChecker {
     }
 
     private Result checkOne(String hostname, List<String> nameservers) {
+        boolean sawNoAnswer = false;
         for (String ns : nameservers) {
             Optional<NsTakeoverDecisionLogic.Match> match = NsTakeoverDecisionLogic.matchProvider(ns);
-            if (match.isPresent() && !respondsAuthoritatively(hostname, ns)) {
-                return new Result(true, match.get().provider().name(), ns);
+            if (match.isEmpty()) {
+                continue;
+            }
+            Boolean answered = probe.apply(hostname, ns);
+            if (Boolean.FALSE.equals(answered)) {
+                return new Result(true, match.get().provider().name(), ns, false);
+            }
+            if (answered == null) {
+                sawNoAnswer = true;
             }
         }
-        return new Result(false, null, null);
+        return new Result(false, null, null, sawNoAnswer);
     }
 
     /**
@@ -102,8 +134,12 @@ class NsTakeoverChecker {
      * (timeout, network error, malformed response) all fall through to "can't confirm a takeover
      * here", same "don't let an inconclusive check produce a CRITICAL false positive" reasoning the
      * SSRF-guard branch above already uses.
+     *
+     * <p>Returns TRUE for an answer other than REFUSED, FALSE for REFUSED, and null when there was
+     * no answer at all (exception/timeout): still never a takeover, but reported as inconclusive
+     * so an open finding isn't resolved by a nameserver that merely didn't reply this run.
      */
-    private boolean respondsAuthoritatively(String hostname, String nsHostname) {
+    private Boolean respondsAuthoritatively(String hostname, String nsHostname) {
         try {
             InetAddress nsAddress = InetAddress.getByName(nsHostname);
             // SSRF guard: this nameserver hostname came from the target's own DNS delegation,
@@ -112,6 +148,8 @@ class NsTakeoverChecker {
             if (SafeAddressValidator.isUnsafeToConnect(nsAddress)) {
                 // Can't safely query it either way - report as "responds fine" (suppresses the
                 // finding) rather than risk a false positive from a check we never actually ran.
+                // Not null/inconclusive: this is a stable, deliberate refusal that would hold an
+                // open finding pinned forever, not a transient failure worth waiting out.
                 return true;
             }
             SimpleResolver directResolver = new SimpleResolver(nsAddress.getHostAddress());
@@ -121,7 +159,7 @@ class NsTakeoverChecker {
             Message response = directResolver.send(Message.newQuery(question));
             return response.getRcode() != Rcode.REFUSED;
         } catch (Exception e) {
-            return true;
+            return null;
         }
     }
 }

@@ -1,5 +1,6 @@
 package org.freedonia.bloodhound.worker.modules.fingerprint;
 
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -33,6 +34,14 @@ import org.springframework.stereotype.Component;
  * legitimately have no A/AAAA record at the root while its real presence
  * lives entirely on subdomains), and the job only fails when literally every
  * attempted host - root included - was unreachable.
+ *
+ * <p>Attribution: a host is credited only with what it served itself - its own responses along
+ * same-host redirects (see {@link TechFetcher}). A host that only redirects to another host
+ * (apex to {@code www}, a subdomain to a SaaS product) is fingerprinted from its own redirect
+ * response alone and reports the destination as {@code response.redirectsTo}; the destination
+ * is fingerprinted only if it is itself a scanned host. Known gap: a same-site destination that
+ * is not yet a known subdomain (or is outside this run's rotating 40-host batch) is not scanned
+ * by this run - it is reported in metadata, not added to the subdomain inventory.
  */
 @Component
 public class FingerprintModule implements ScanModule {
@@ -65,7 +74,10 @@ public class FingerprintModule implements ScanModule {
         // A/AAAA resolution done as one batched, internally-concurrent call
         // (SubdomainDnsResolver already bounds and parallelizes this) rather
         // than per-hostname inside the fetch loop below.
-        Map<String, List<String>> ipsByHost = new SubdomainDnsResolver().resolveAll(hostnames);
+        Map<String, SubdomainDnsResolver.HostAnswer<List<String>>> answers =
+                new SubdomainDnsResolver().resolveAddresses(hostnames);
+        Map<String, List<String>> ipsByHost = new LinkedHashMap<>();
+        answers.forEach((host, answer) -> ipsByHost.put(host, answer.isFound() ? answer.value() : List.of()));
 
         HostFanOut.ValueResult<Map<String, Object>> result = HostFanOut.runPerHost(
                 context.hostname(),
@@ -75,8 +87,34 @@ public class FingerprintModule implements ScanModule {
                 PER_HOST_TIMEOUT_SECONDS,
                 hostname -> fingerprintOne(hostname, ipsByHost.getOrDefault(hostname, List.of()), context.hostname(), subdomains));
 
-        return new ModuleResult(List.<RawFinding>of(), Map.of("fingerprints", result.perHostResults()));
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("fingerprints", result.perHostResults());
+        metadata.put("hostsCovered", result.hostsCovered());
+        metadata.put("hostsAttempted", result.hostsAttempted());
+        metadata.put(HOSTS_WITHOUT_ADDRESS_KEY, hostsWithoutAddress(answers, result.hostsCovered()));
+        return new ModuleResult(List.<RawFinding>of(), metadata);
     }
+
+    /**
+     * Hosts whose name definitively has no A/AAAA record (NXDOMAIN, or NODATA on both) and that did
+     * not answer anyway. The central store drops their stored fingerprints: a host that no longer
+     * exists runs nothing, and keeping its last fingerprint would keep its TECH_* findings open
+     * forever. A host whose lookup was merely inconclusive, or that resolved but did not answer
+     * HTTP, is NOT listed - that run says nothing about what it runs, so its row is kept.
+     */
+    static List<String> hostsWithoutAddress(
+            Map<String, SubdomainDnsResolver.HostAnswer<List<String>>> answers, List<String> hostsCovered) {
+        Set<String> covered = new java.util.HashSet<>(hostsCovered);
+        return answers.entrySet().stream()
+                .filter(e -> e.getValue().status() == SubdomainDnsResolver.Status.ABSENT)
+                .map(Map.Entry::getKey)
+                .filter(host -> !covered.contains(host))
+                .sorted()
+                .toList();
+    }
+
+    /** Metadata key for {@link #hostsWithoutAddress} - read by central-server's FingerprintIngestionService. */
+    static final String HOSTS_WITHOUT_ADDRESS_KEY = "hostsWithoutAddress";
 
     private Map<String, Object> fingerprintOne(
             String hostname, List<String> ips, String targetRootHostname, List<String> knownSubdomains) throws Exception {
@@ -112,7 +150,10 @@ public class FingerprintModule implements ScanModule {
         }
 
         List<String> thirdPartyOrigins = ThirdPartyOriginDecisionLogic.extractThirdPartyOrigins(
-                "https://" + hostname + "/", fetched.body(), targetRootHostname, knownSubdomains);
+                fetched.finalUrl() != null ? fetched.finalUrl() : "https://" + hostname + "/",
+                fetched.body(),
+                targetRootHostname,
+                knownSubdomains);
 
         Map<String, Object> entry = new java.util.LinkedHashMap<>();
         entry.put("hostname", hostname);
@@ -133,6 +174,18 @@ public class FingerprintModule implements ScanModule {
         if (hostingAsn != null) entry.put("hostingAsn", hostingAsn);
         if (hostingAsnOrg != null) entry.put("hostingAsnOrg", hostingAsnOrg);
         entry.put("thirdPartyOrigins", thirdPartyOrigins);
+        // What the host answered, so the UI (and the central store) can tell "runs nothing we
+        // recognise" from "only redirects elsewhere" from "was not gradeable this run".
+        // evaluated=false (a 5xx, 429 or WAF challenge) tells FingerprintIngestionService to keep
+        // the host's previously stored fingerprint rather than replace it with this thin one.
+        Map<String, Object> response = new java.util.LinkedHashMap<>();
+        response.put("kind", fetched.grade().kind().name());
+        response.put("reason", fetched.grade().reason());
+        if (fetched.redirectsTo() != null) {
+            response.put("redirectsTo", fetched.redirectsTo());
+        }
+        entry.put("response", response);
+        entry.put("evaluated", fetched.evaluated());
         return entry;
     }
 }

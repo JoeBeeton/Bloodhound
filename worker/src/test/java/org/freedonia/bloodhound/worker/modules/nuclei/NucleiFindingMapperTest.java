@@ -128,4 +128,68 @@ class NucleiFindingMapperTest {
                 .get(0);
         assertThat(f.evidence()).doesNotContainKey("matcherName");
     }
+
+    private static NucleiFinding matcher(String templateId, String matchedAt, String matcherName) {
+        return new NucleiFinding(templateId, "Test Finding", "info", "desc", "example.com", matchedAt,
+                null, List.of(), null, null, matcherName);
+    }
+
+    /** waf-detect prints one line per vendor signature that matched; none may be lost. */
+    @Test
+    void severalMatchersAtOneUrl_mergeIntoOneFinding_withEveryMatcherName() {
+        List<RawFinding> findings = NucleiFindingMapper.map(List.of(
+                matcher("waf-detect", "https://www.example.com", "cloudflare"),
+                matcher("waf-detect", "https://www.example.com", "akamai"),
+                matcher("waf-detect", "https://www.example.com", "cloudflare")));
+
+        assertThat(findings).hasSize(1);
+        assertThat(findings.get(0).affectedAsset()).isEqualTo("https://www.example.com");
+        assertThat(findings.get(0).evidence().get("matcherNames")).asList().containsExactly("akamai", "cloudflare");
+        // The single-name key existing readers use no longer depends on nuclei's output order.
+        assertThat(findings.get(0).evidence()).containsEntry("matcherName", "akamai");
+    }
+
+    @Test
+    void mergedFinding_isTheSameWhateverOrderNucleiPrintedTheMatchersIn() {
+        NucleiFinding a = matcher("tech-detect", "https://www.example.com", "nginx");
+        NucleiFinding b = matcher("tech-detect", "https://www.example.com", "php");
+
+        assertThat(NucleiFindingMapper.map(List.of(a, b))).isEqualTo(NucleiFindingMapper.map(List.of(b, a)));
+    }
+
+    @Test
+    void mergedFinding_unionsExtractedResults() {
+        NucleiFinding a = new NucleiFinding("tech-detect", "Tech", "info", "d", "example.com", "https://example.com",
+                null, List.of("1.0"), null, null, "nginx");
+        NucleiFinding b = new NucleiFinding("tech-detect", "Tech", "info", "d", "example.com", "https://example.com",
+                null, List.of("8.2"), null, null, "php");
+
+        RawFinding f = NucleiFindingMapper.map(List.of(a, b)).get(0);
+
+        assertThat(f.evidence().get("extractedResults")).asList().hasSize(2);
+    }
+
+    @Test
+    void missingSecurityHeaders_nativeCoveredMatchersDropped_restMerged() {
+        String url = "https://www.example.com";
+        List<RawFinding> findings = NucleiFindingMapper.map(List.of(
+                matcher("http-missing-security-headers", url, "content-security-policy"),
+                matcher("http-missing-security-headers", url, "strict-transport-security"),
+                matcher("http-missing-security-headers", url, "clear-site-data"),
+                matcher("http-missing-security-headers", url, "x-permitted-cross-domain-policies")));
+
+        assertThat(findings).hasSize(1);
+        assertThat(findings.get(0).evidence().get("matcherNames")).asList()
+                .containsExactly("clear-site-data", "x-permitted-cross-domain-policies");
+    }
+
+    @Test
+    void templateWhollyCoveredByANativeRule_isDropped() {
+        List<RawFinding> findings = NucleiFindingMapper.map(List.of(
+                matcher("git-config", "https://www.example.com/.git/config", null),
+                matcher("http-missing-security-headers", "https://www.example.com", "x-frame-options"),
+                matcher("exposed-panel", "https://www.example.com/admin", null)));
+
+        assertThat(findings).extracting(RawFinding::ruleId).containsExactly("NUCLEI_exposed-panel");
+    }
 }

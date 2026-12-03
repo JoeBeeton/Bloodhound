@@ -4,13 +4,15 @@ import java.net.URI;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 
 /**
  * Pure interpretation of an already-fetched homepage body into a bounded
- * list of same-scheme document URLs worth downloading - no network calls,
+ * list of in-scope document URLs worth downloading (see {@link #inScope(String, String)}) - no network calls,
  * fully unit-testable. Deliberately only looks at the homepage a module
  * already fetched for itself (genuinely passive, equivalent to a browser
  * loading one page) rather than crawling further - multi-page crawling is a
@@ -55,14 +57,10 @@ public final class DocumentLinkDecisionLogic {
                 }
                 // A security review found this had no host restriction at all: any http(s) link
                 // with a document extension, anywhere on the internet, got downloaded (up to
-                // MAX_DOCUMENTS_PER_HOST) and parsed by PDFBox/POI on the shared worker. The fetch
-                // itself is already SSRF-gated elsewhere, so this isn't internal SSRF - it's an
+                // MAX_DOCUMENTS_PER_HOST) and parsed by PDFBox/POI on the shared worker - an
                 // untrusted-document-parser attack surface plus a bounded open fetch of arbitrary
-                // third-party URLs, both worth closing. isSameSite (not exact-host-equals) so a
-                // target's own CDN subdomain still works - a homepage linking its own documents
-                // from a different subdomain of the same site is the common, legitimate case this
-                // feature exists for; a genuinely unrelated third-party domain is not.
-                if (!isSameSite(resolved.getHost(), baseHost)) {
+                // third-party URLs. See inScope for which hosts count as the target's own.
+                if (!inScope(resolved.getHost(), baseHost)) {
                     continue;
                 }
                 results.add(resolved.toString());
@@ -74,51 +72,60 @@ public final class DocumentLinkDecisionLogic {
     }
 
     /**
-     * True if one host is the other, or a subdomain of the other - checked as a proper
-     * dot-anchored suffix in both directions (never a bare {@code endsWith} on the unanchored
-     * string), so "example.com.evil.com" is correctly rejected as a link host for base host
-     * "example.com" rather than confused for a legitimate subdomain. Deliberately not a full
-     * eTLD+1/public-suffix comparison - that needs a maintained public suffix list this codebase
-     * doesn't otherwise depend on; this dot-anchored subdomain check covers the actual case this
-     * exists for (a homepage linking its own CDN/docs subdomain) without that dependency, at the
-     * cost of not treating two independent subdomains of a shared multi-part public suffix (e.g.
-     * "a.example.co.uk" and "b.example.co.uk") as the same site - a narrower, not broader, result
-     * than the eTLD+1 comparison would give.
-     *
-     * <p>A rules-parity review found the un-bounded reverse direction a real bug, not just an
-     * eTLD+1 imprecision: {@code baseHost.endsWith("." + linkHost)} with no limit on how many
-     * labels get peeled lets an attacker-controlled href on the target's own homepage name
-     * ANY dot-suffix of the real host - including a bare public suffix. A page at
-     * "www.example.com" linking {@code href="https://com/malicious.pdf"} would have this method
-     * return true ("www.example.com".endsWith(".com")), downloading and parsing a document from a
-     * domain the attacker (anyone who can register under that TLD) controls, not the target's own
-     * site. Bounded to peeling exactly one label - the stated legitimate case (the apex and its
-     * immediate subdomain treated as the same site, in either direction) still works; an
-     * arbitrary-depth/public-suffix match in the risky (reverse) direction no longer does. The
-     * forward direction (linkHost an arbitrary-depth subdomain of baseHost) is left unbounded on
-     * purpose - it was never the bug: a deeper, more-specific name under the real target site
-     * carries no equivalent risk, since it can never resolve to a shorter public suffix the
-     * attacker doesn't control.
+     * Whether a document at {@code url} belongs to the scanned host's organisation: an http(s) URL
+     * whose host passes {@link #inScope(String, String)}. Also the redirect policy for document
+     * downloads (DocumentFetcher#fetchDocument): a linked document that redirects out of scope is
+     * not followed, so another organisation's file is never downloaded and reported under the
+     * target's URL.
      */
-    private static boolean isSameSite(String linkHost, String baseHost) {
-        if (linkHost == null || baseHost == null) {
+    public static boolean inScope(URI url, String scannedHost) {
+        if (url == null) {
             return false;
         }
-        String a = linkHost.toLowerCase(Locale.ROOT);
-        String b = baseHost.toLowerCase(Locale.ROOT);
-        if (a.equals(b) || a.endsWith("." + b)) {
-            return true;
+        String scheme = url.getScheme();
+        if (scheme == null || !(scheme.equalsIgnoreCase("http") || scheme.equalsIgnoreCase("https"))) {
+            return false;
         }
-        return isOneLabelSubdomainOf(b, a);
+        return inScope(url.getHost(), scannedHost);
     }
 
-    /** True iff {@code host} is exactly {@code "<one-label>." + ofParent}, not an arbitrary-depth descendant. */
-    private static boolean isOneLabelSubdomainOf(String host, String ofParent) {
-        if (!host.endsWith("." + ofParent)) {
+    /**
+     * The document-scope decision: a linked document is the target's own when its host is the
+     * scanned host itself, or shares the scanned host's organizational domain
+     * ({@link RegistrableDomains#organizationalDomain}, Public Suffix List ICANN + PRIVATE
+     * sections). Every scanned host is the target's root or one of its subdomains, so in practice
+     * that is "anywhere under the target's own organizational domain": {@code www.example.com}
+     * linking {@code docs.example.com/handbook.pdf} or {@code example.com/x.pdf} is in, and so is
+     * the same pattern under a multi-label suffix ({@code www.example.co.uk} linking
+     * {@code files.example.co.uk}).
+     *
+     * <p>What it replaced: a hand-rolled check (no public suffix list was available then) that
+     * accepted the scanned host's own subdomains at any depth plus its immediate parent, and
+     * nothing else - so a sibling subdomain ({@code www} linking {@code assets}), the commonest
+     * legitimate case, was rejected, while the reverse direction needed a one-label bound to stop
+     * {@code https://com/x.pdf} counting as "the parent".
+     *
+     * <p>Out of scope, as before: a document on any other organisation's host - a third-party
+     * CDN, file-sharing or SaaS host linked from the customer's page. That is a judgement call:
+     * the link is the customer's choice and the file may well be theirs, but the host is not, so
+     * the scanner cannot attribute what that host serves (or will serve tomorrow) to the target,
+     * the finding would be keyed on someone else's URL, and fetching and parsing arbitrary
+     * third-party documents is the parser-attack-surface problem described above. A private
+     * suffix counts as its own organisation: a page on {@code foo.github.io} does not pull in
+     * {@code bar.github.io}. A host with no organizational domain (an IP literal, a bare public
+     * suffix like {@code com}) matches only itself.
+     */
+    public static boolean inScope(String linkHost, String scannedHost) {
+        if (linkHost == null || scannedHost == null) {
             return false;
         }
-        String leadingLabels = host.substring(0, host.length() - ofParent.length() - 1);
-        return !leadingLabels.isEmpty() && leadingLabels.indexOf('.') == -1;
+        String link = RegistrableDomains.normalize(linkHost);
+        String scanned = RegistrableDomains.normalize(scannedHost);
+        if (link.equals(scanned)) {
+            return true;
+        }
+        Optional<String> scannedOrg = RegistrableDomains.organizationalDomain(scanned);
+        return scannedOrg.isPresent() && scannedOrg.equals(RegistrableDomains.organizationalDomain(link));
     }
 
     private static String extensionOf(String href) {

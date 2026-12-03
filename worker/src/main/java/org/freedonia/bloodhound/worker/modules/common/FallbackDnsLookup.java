@@ -13,8 +13,9 @@ import org.xbill.DNS.TextParseException;
 
 /**
  * One DNS lookup path for the fetchers that used to each hardcode Cloudflare's 1.1.1.1 as
- * their only resolver (DnsRecordFetcher, DnsZoneFetcher, AsnFetcher - SubdomainDnsResolver
- * grew its own copy of this fallback first, see its javadoc for the original diagnosis).
+ * their only resolver (DnsRecordFetcher, DnsZoneFetcher, AsnFetcher, and SubdomainDnsResolver,
+ * which grew its own retry-on-empty copy of this fallback first - see its javadoc for the
+ * original diagnosis and why retrying only on FAILED still covers it).
  *
  * <p>Two things the old pattern got wrong, both found by a rules audit of the live findings:
  *
@@ -34,19 +35,68 @@ import org.xbill.DNS.TextParseException;
  *       SUCCESSFUL, HOST_NOT_FOUND and TYPE_NOT_FOUND are real answers; UNRECOVERABLE and
  *       TRY_AGAIN are not - so callers can refuse to turn "unknown" into "missing".
  * </ol>
+ *
+ * <p>For two months that distinction was only consulted by DnsRecordFetcher's NS canary: every
+ * later query in the same job still read {@code records()} alone, so one SERVFAIL on
+ * {@code _dmarc.<domain>} after a healthy canary was a HIGH "DMARC missing". {@link Answer} now
+ * carries the full {@link Outcome} (and which resolver gave it) so each caller can keep
+ * present / definitively-absent / unknown apart all the way to the rule that reads it.
  */
-public final class FallbackDnsLookup {
+public final class FallbackDnsLookup implements DnsLookup {
 
     private static final Logger log = LoggerFactory.getLogger(FallbackDnsLookup.class);
     private static final String PUBLIC_RESOLVER = "1.1.1.1";
     private static final Duration TIMEOUT = Duration.ofSeconds(4);
 
-    /** {@code answered} is false only when neither resolver produced any authoritative-or-negative answer. */
-    public record Answer(List<Record> records, boolean answered) {
-        public static final Answer FAILED = new Answer(List.of(), false);
+    /** Label for {@link Answer#resolver()} when the public resolver answered. */
+    public static final String RESOLVER_PUBLIC = "public (" + PUBLIC_RESOLVER + ")";
+
+    /** Label for {@link Answer#resolver()} when only the platform resolver answered. */
+    public static final String RESOLVER_SYSTEM = "system";
+
+    /**
+     * What the resolver said, one level finer than answered/failed. NXDOMAIN and NODATA are both
+     * "the record is absent", but they are different facts about the name (it does not exist at
+     * all vs it exists without this type), and a "missing" finding's evidence can say which.
+     */
+    public enum Outcome {
+        /** NOERROR with at least one record of the queried type (possibly via a CNAME chain). */
+        RECORDS,
+        /** The name does not exist (or was not a valid DNS name to begin with). */
+        NXDOMAIN,
+        /** The name exists but has no records of the queried type. */
+        NODATA,
+        /** No resolver gave any answer: SERVFAIL, REFUSED, timeout or network error on every path. */
+        FAILED
+    }
+
+    /**
+     * @param resolver which resolver produced the answer ({@link #RESOLVER_PUBLIC} or
+     *     {@link #RESOLVER_SYSTEM}), null when {@code outcome} is FAILED or no resolver was asked
+     */
+    public record Answer(List<Record> records, Outcome outcome, String resolver) {
+        public static final Answer FAILED = new Answer(List.of(), Outcome.FAILED, null);
+
+        /** False only when neither resolver produced any authoritative-or-negative answer. */
+        public boolean answered() {
+            return outcome != Outcome.FAILED;
+        }
 
         public boolean isEmpty() {
             return records.isEmpty();
+        }
+
+        /** A definitive answer with records in it. */
+        public static Answer records(List<Record> records, String resolver) {
+            return new Answer(List.copyOf(records), records.isEmpty() ? Outcome.NODATA : Outcome.RECORDS, resolver);
+        }
+
+        public static Answer nxdomain(String resolver) {
+            return new Answer(List.of(), Outcome.NXDOMAIN, resolver);
+        }
+
+        public static Answer nodata(String resolver) {
+            return new Answer(List.of(), Outcome.NODATA, resolver);
         }
     }
 
@@ -86,19 +136,20 @@ public final class FallbackDnsLookup {
         return resolver;
     }
 
+    @Override
     public Answer lookup(String name, int type) {
-        Answer fromPrimary = run(name, type, primary);
+        Answer fromPrimary = run(name, type, primary, RESOLVER_PUBLIC);
         if (fromPrimary.answered() || system == null) {
             return fromPrimary;
         }
-        Answer fromSystem = run(name, type, system);
+        Answer fromSystem = run(name, type, system, RESOLVER_SYSTEM);
         if (!fromSystem.answered()) {
             log.warn("DNS lookup {} type {} failed on both the public and the system resolver", name, type);
         }
         return fromSystem;
     }
 
-    private static Answer run(String name, int type, Resolver resolver) {
+    private static Answer run(String name, int type, Resolver resolver, String label) {
         if (resolver == null) {
             return Answer.FAILED;
         }
@@ -106,15 +157,26 @@ public final class FallbackDnsLookup {
             Lookup lookup = new Lookup(name, type);
             lookup.setResolver(resolver);
             Record[] records = lookup.run();
-            if (!isDefinitive(lookup.getResult())) {
+            Outcome outcome = outcomeOf(lookup.getResult());
+            if (outcome == Outcome.FAILED) {
                 return Answer.FAILED;
             }
-            return new Answer(records == null ? List.of() : List.of(records), true);
+            return new Answer(records == null ? List.of() : List.of(records), outcome, label);
         } catch (TextParseException | IllegalArgumentException e) {
             // Malformed name ("_dmarc." + an already-invalid hostname) - a definitive "no records",
-            // not a resolver problem.
-            return new Answer(List.of(), true);
+            // not a resolver problem. No resolver was asked, so none is credited with the answer.
+            return new Answer(List.of(), Outcome.NXDOMAIN, null);
         }
+    }
+
+    /** dnsjava's Lookup result code mapped onto {@link Outcome} - see {@link #isDefinitive}. */
+    static Outcome outcomeOf(int lookupResult) {
+        return switch (lookupResult) {
+            case Lookup.SUCCESSFUL -> Outcome.RECORDS;
+            case Lookup.HOST_NOT_FOUND -> Outcome.NXDOMAIN;
+            case Lookup.TYPE_NOT_FOUND -> Outcome.NODATA;
+            default -> Outcome.FAILED;
+        };
     }
 
     /**

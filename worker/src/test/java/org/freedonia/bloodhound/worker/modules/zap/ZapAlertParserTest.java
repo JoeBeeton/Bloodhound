@@ -16,6 +16,7 @@ class ZapAlertParserTest {
                   "alerts": [
                     {
                       "pluginId": "10038",
+                      "alertRef": "10038-1",
                       "alert": "Content Security Policy (CSP) Header Not Set",
                       "name": "Content Security Policy (CSP) Header Not Set",
                       "risk": "Medium",
@@ -36,6 +37,7 @@ class ZapAlertParserTest {
         assertThat(alerts).hasSize(1);
         ZapAlert alert = alerts.get(0);
         assertThat(alert.pluginId()).isEqualTo("10038");
+        assertThat(alert.alertRef()).isEqualTo("10038-1");
         assertThat(alert.name()).isEqualTo("Content Security Policy (CSP) Header Not Set");
         assertThat(alert.risk()).isEqualTo("Medium");
         assertThat(alert.confidence()).isEqualTo("High");
@@ -57,6 +59,7 @@ class ZapAlertParserTest {
 
         assertThat(alerts).hasSize(1);
         assertThat(alerts.get(0).name()).isEqualTo("Cross Site Scripting (Reflected)");
+        assertThat(alerts.get(0).alertRef()).as("absent from older ZAP versions").isNull();
     }
 
     @Test

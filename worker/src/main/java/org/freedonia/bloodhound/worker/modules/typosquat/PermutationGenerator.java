@@ -5,8 +5,9 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 
 /**
  * Generates typosquat/lookalike-domain candidates for a root domain, covering
@@ -14,10 +15,13 @@ import java.util.Map;
  * dnstwist tool uses as its reference - this is an independent
  * implementation, not a dependency on that tool).
  *
- * <p>Domain splitting is a simple last-dot split (label + tld) - the same
- * simplification {@code WhoisFetcher.tldOf()} already uses elsewhere in this
- * codebase. A full public-suffix-list-aware split (to correctly handle
- * multi-part TLDs like co.uk) is a known limitation, not solved here.
+ * <p>The domain is split with the Public Suffix List (see {@link RegistrableDomains#organizationalSplit}):
+ * the label permuted is the organizational domain's own label and the suffix is kept whole. The
+ * old last-dot split permuted "example.co" under "uk" for example.co.uk - spending the candidate
+ * cap on names like "example.c0.uk" and "exampleco.uk" that are other registrations entirely -
+ * and for a sub-domain target (app.example.com) permuted "app.example", generating sub-domains
+ * of unrelated zones instead of lookalikes of the brand. A target that is not under a known
+ * suffix falls back to the PSL default rule (last label is the suffix).
  *
  * <p>Techniques are added in an order that puts the small, high-confidence
  * categories (TLD swap, homoglyph) first and the length-scaling ones
@@ -72,12 +76,13 @@ public final class PermutationGenerator {
     private PermutationGenerator() {}
 
     public static List<Candidate> generate(String rootDomain) {
-        int lastDot = rootDomain == null ? -1 : rootDomain.lastIndexOf('.');
-        if (lastDot <= 0 || lastDot == rootDomain.length() - 1) {
+        Optional<RegistrableDomains.Split> split = RegistrableDomains.organizationalSplit(rootDomain);
+        if (split.isEmpty()) {
             return List.of();
         }
-        String label = rootDomain.substring(0, lastDot).toLowerCase(Locale.ROOT);
-        String tld = rootDomain.substring(lastDot + 1).toLowerCase(Locale.ROOT);
+        String label = split.get().label();
+        // "tld" below is the whole public suffix ("co.uk"), swapped and re-attached as one unit.
+        String tld = split.get().suffix();
 
         // domain -> first-assigned permutation type. LinkedHashMap for determinism, and putIfAbsent
         // gives a stable pick on the rare occasion two techniques generate the same string.
@@ -92,7 +97,7 @@ public final class PermutationGenerator {
         addHyphenations(label, tld, byDomain);
         addAdjacentKeySubstitutions(label, tld, byDomain);
 
-        byDomain.remove(rootDomain.toLowerCase(Locale.ROOT));
+        byDomain.remove(split.get().domain());
 
         List<Candidate> result = new ArrayList<>();
         for (Map.Entry<String, String> entry : byDomain.entrySet()) {

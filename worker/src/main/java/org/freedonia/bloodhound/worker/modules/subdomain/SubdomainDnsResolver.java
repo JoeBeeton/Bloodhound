@@ -1,6 +1,5 @@
 package org.freedonia.bloodhound.worker.modules.subdomain;
 
-import java.net.UnknownHostException;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
@@ -11,322 +10,249 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import org.xbill.DNS.ARecord;
+import java.util.function.Function;
+import org.freedonia.bloodhound.worker.modules.common.DnsLookup;
+import org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup;
+import org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer;
+import org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Outcome;
 import org.xbill.DNS.AAAARecord;
+import org.xbill.DNS.ARecord;
 import org.xbill.DNS.CNAMERecord;
-import org.xbill.DNS.Lookup;
 import org.xbill.DNS.MXRecord;
-import org.xbill.DNS.Name;
 import org.xbill.DNS.NSRecord;
+import org.xbill.DNS.Name;
 import org.xbill.DNS.Record;
-import org.xbill.DNS.Resolver;
-import org.xbill.DNS.SimpleResolver;
 import org.xbill.DNS.Type;
 
 /**
- * Resolves A/AAAA records for a batch of discovered subdomains, bounded and
- * concurrent since there can be dozens to hundreds of hostnames per target.
- * Uses the same public resolver as DnsPostureModule (Cloudflare 1.1.1.1) for
- * the same reason - reliable answers regardless of the deployment
- * environment's local stub resolver - but over UDP rather than TCP: A/AAAA
- * responses are small (unlike the large TXT record sets that forced TCP
- * there), so plain UDP is fine and considerably faster across many parallel
- * lookups.
+ * Bounded, concurrent A/AAAA/CNAME/NS/MX resolution for batches of hostnames (dozens to
+ * thousands per target), with a per-host answer that keeps three states apart: the name has
+ * records ({@link Status#FOUND}), it definitively has none - NXDOMAIN or NODATA -
+ * ({@link Status#ABSENT}), or no resolver gave an answer ({@link Status#UNKNOWN}).
  *
- * <p>A live false negative: every subdomain of a real target came back with
- * an empty IP list here - marking all of them inactive and leaving
- * HostFanOut with nothing to scan but the (legitimately non-resolving) apex
- * - even though one of those subdomains demonstrably resolves (confirmed
- * both via the host's own normal resolver and via this exact container's
- * embedded DNS at 127.0.0.11/getent). Root cause: this machine's VPN routes
- * 1.1.1.1 through its tunnel and applies DNS-leak-protection to it, which
- * silently drops direct UDP/53 queries to public resolvers - the very thing
- * this class exists to bypass local-resolver problems with. dnsjava's
- * {@code Lookup} collapses that into the same empty result as a genuine
- * NXDOMAIN, so there was no way to tell "really no record" from "that
- * specific query got eaten in transit" from here. {@link #systemResolver} is
- * a second attempt against whatever this environment's own default resolver
- * chain resolves to (its own doc comment on why that's viable now, unlike
- * being the sole resolver) - only consulted when the direct-to-1.1.1.1
- * attempt comes back empty, so a genuinely correct NXDOMAIN just costs one
- * harmless extra query, while a leak-protection-eaten query gets a real
- * second chance instead of silently marking a live host as dead.
+ * <p>Why the third state matters: this class used to catch every failure and run
+ * {@code Lookup.run() == null}, so a SERVFAIL, a timeout or its own future timeout all became an
+ * empty list. Downstream that empty list was "this subdomain no longer resolves" (a
+ * SUBDOMAIN_STALE_NOT_RESOLVING finding, the host marked inactive and dropped from that cycle's
+ * Tier 1/2 fan-out), "this typosquat candidate is unregistered" (resolving its open finding), or
+ * "no CNAME/NS, nothing to take over" (resolving an open CRITICAL takeover finding) - each
+ * recreated on the next healthy run with its triage state lost.
+ *
+ * <p>Resolution goes through {@link FallbackDnsLookup} (Cloudflare first, then the platform
+ * resolver) over UDP - A/AAAA/CNAME/NS/MX answers are small, and dnsjava retries over TCP by
+ * itself on a truncated reply. This class used to carry its own copy of that fallback, which
+ * retried on the system resolver whenever the public one came back EMPTY: the original diagnosis
+ * was a VPN's DNS-leak protection silently dropping UDP/53 to 1.1.1.1, and with only
+ * {@code records == null} to go on, "dropped in transit" and NXDOMAIN looked the same, so an
+ * empty answer was the only trigger available. A dropped query is a timeout, which dnsjava
+ * reports as TRY_AGAIN - FallbackDnsLookup's FAILED - so retrying only on FAILED still covers
+ * that case, and a genuine NXDOMAIN/NODATA from a public resolver is the external view of the
+ * name this scanner is meant to report on; asking the platform resolver to second-guess it bought
+ * nothing but an extra query per dead host.
  */
 public class SubdomainDnsResolver {
 
-    private static final String PUBLIC_RESOLVER = "1.1.1.1";
-    private static final int POOL_SIZE = 20;
-    private static final Duration PER_LOOKUP_TIMEOUT = Duration.ofSeconds(5);
+    /** What one host's lookup established - see the class javadoc. */
+    public enum Status {
+        FOUND,
+        ABSENT,
+        UNKNOWN
+    }
 
-    private final Resolver resolver;
-    private final Resolver systemResolver;
+    /**
+     * One host's answer. {@code value} is the parsed records for FOUND (which can still be an
+     * empty list - an MX set holding only a null MX) and null otherwise.
+     */
+    public record HostAnswer<T>(Status status, T value) {
+        private static final HostAnswer<?> UNKNOWN_ANSWER = new HostAnswer<>(Status.UNKNOWN, null);
+        private static final HostAnswer<?> ABSENT_ANSWER = new HostAnswer<>(Status.ABSENT, null);
+
+        public static <T> HostAnswer<T> found(T value) {
+            return new HostAnswer<>(Status.FOUND, value);
+        }
+
+        @SuppressWarnings("unchecked")
+        public static <T> HostAnswer<T> absent() {
+            return (HostAnswer<T>) ABSENT_ANSWER;
+        }
+
+        @SuppressWarnings("unchecked")
+        public static <T> HostAnswer<T> unknown() {
+            return (HostAnswer<T>) UNKNOWN_ANSWER;
+        }
+
+        public boolean isUnknown() {
+            return status == Status.UNKNOWN;
+        }
+
+        public boolean isFound() {
+            return status == Status.FOUND;
+        }
+    }
+
+    private static final int POOL_SIZE = 20;
+
+    /**
+     * How long {@link #batch} waits on each host's future. A/AAAA is two queries, each of which
+     * can spend FallbackDnsLookup's 4s timeout on both resolvers: 16s worst case before it reports
+     * FAILED on its own. The old 5s here was shorter than one public-timeout-then-system-answer
+     * round trip, so a slow-but-working resolver read as "does not resolve".
+     */
+    private static final Duration PER_HOST_WAIT = Duration.ofSeconds(20);
+
+    private final DnsLookup dns;
 
     public SubdomainDnsResolver() {
-        try {
-            SimpleResolver simpleResolver = new SimpleResolver(PUBLIC_RESOLVER);
-            simpleResolver.setTimeout(Duration.ofSeconds(3));
-            this.resolver = simpleResolver;
-        } catch (UnknownHostException e) {
-            throw new IllegalStateException("failed to configure DNS resolver " + PUBLIC_RESOLVER, e);
-        }
-        // No-arg SimpleResolver reads whatever this environment's own platform DNS config points
-        // at (this container's /etc/resolv.conf - Docker's embedded 127.0.0.11 here) - see this
-        // class's own doc comment for why a second, independent resolver is now worth having
-        // rather than trusting the direct public-resolver query alone.
-        Resolver fallback;
-        try {
-            SimpleResolver systemSimpleResolver = new SimpleResolver();
-            systemSimpleResolver.setTimeout(Duration.ofSeconds(3));
-            fallback = systemSimpleResolver;
-        } catch (UnknownHostException e) {
-            fallback = null;
-        }
-        this.systemResolver = fallback;
+        this(new FallbackDnsLookup(false));
     }
 
+    /** For tests: a fake resolver. */
+    public SubdomainDnsResolver(DnsLookup dns) {
+        this.dns = dns;
+    }
+
+    /**
+     * A/AAAA for each host: FOUND with the addresses, ABSENT when the name definitively has
+     * neither (NXDOMAIN on either query, or NODATA on both), UNKNOWN otherwise.
+     */
+    public Map<String, HostAnswer<List<String>>> resolveAddresses(Collection<String> hostnames) {
+        return batch(hostnames, this::addressesOf);
+    }
+
+    /**
+     * Addresses only, with ABSENT and UNKNOWN both as an empty list - for callers that use the
+     * addresses as best-effort input and never turn their absence into a finding or a liveness
+     * decision (FingerprintModule's ASN lookup). Anything that does must use
+     * {@link #resolveAddresses}.
+     */
     public Map<String, List<String>> resolveAll(Collection<String> hostnames) {
+        Map<String, List<String>> results = new LinkedHashMap<>();
+        resolveAddresses(hostnames).forEach((host, answer) -> results.put(host, answer.isFound() ? answer.value() : List.of()));
+        return results;
+    }
+
+    /** The CNAME target per host: FOUND, ABSENT (no CNAME - most hosts) or UNKNOWN. */
+    public Map<String, HostAnswer<String>> lookupCnames(Collection<String> hostnames) {
+        return batch(hostnames, host -> parsed(dns.lookup(host, Type.CNAME), SubdomainDnsResolver::cnameTarget));
+    }
+
+    /** NS targets per host: FOUND, ABSENT (no delegation of its own - most subdomains) or UNKNOWN. */
+    public Map<String, HostAnswer<List<String>>> lookupNameServers(Collection<String> hostnames) {
+        return batch(hostnames, host -> parsed(dns.lookup(host, Type.NS), SubdomainDnsResolver::nsTargets));
+    }
+
+    /** MX targets per host (null MX dropped): FOUND, ABSENT or UNKNOWN. */
+    public Map<String, HostAnswer<List<String>>> lookupMxHosts(Collection<String> hostnames) {
+        return batch(hostnames, host -> parsed(dns.lookup(host, Type.MX), SubdomainDnsResolver::mxTargets));
+    }
+
+    private HostAnswer<List<String>> addressesOf(String hostname) {
+        Answer a = dns.lookup(hostname, Type.A);
+        Answer aaaa = dns.lookup(hostname, Type.AAAA);
+        List<String> ips = new ArrayList<>(addresses(a));
+        ips.addAll(addresses(aaaa));
+        if (!ips.isEmpty()) {
+            // Either family answering is enough to call the host live, even if the other failed.
+            return HostAnswer.found(List.copyOf(ips));
+        }
+        // NXDOMAIN is about the name, not the type: one NXDOMAIN settles it whatever the other
+        // query did. NODATA is per type, so it takes both to say "no addresses at all".
+        if (a.outcome() == Outcome.NXDOMAIN || aaaa.outcome() == Outcome.NXDOMAIN) {
+            return HostAnswer.absent();
+        }
+        if (a.answered() && aaaa.answered()) {
+            return HostAnswer.absent();
+        }
+        return HostAnswer.unknown();
+    }
+
+    private static <T> HostAnswer<T> parsed(Answer answer, Function<List<Record>, T> parse) {
+        return switch (answer.outcome()) {
+            case RECORDS -> HostAnswer.found(parse.apply(answer.records()));
+            case NXDOMAIN, NODATA -> HostAnswer.absent();
+            case FAILED -> HostAnswer.unknown();
+        };
+    }
+
+    private static List<String> addresses(Answer answer) {
+        List<String> ips = new ArrayList<>();
+        for (Record record : answer.records()) {
+            if (record instanceof ARecord a) {
+                ips.add(a.getAddress().getHostAddress());
+            } else if (record instanceof AAAARecord aaaa) {
+                ips.add(aaaa.getAddress().getHostAddress());
+            }
+        }
+        return ips;
+    }
+
+    private static String cnameTarget(List<Record> records) {
+        for (Record record : records) {
+            if (record instanceof CNAMERecord cname) {
+                return cname.getTarget().toString(true);
+            }
+        }
+        return null;
+    }
+
+    private static List<String> nsTargets(List<Record> records) {
+        List<String> nameservers = new ArrayList<>();
+        for (Record record : records) {
+            if (record instanceof NSRecord ns) {
+                nameservers.add(ns.getTarget().toString(true));
+            }
+        }
+        return List.copyOf(nameservers);
+    }
+
+    private static List<String> mxTargets(List<Record> records) {
+        List<String> targets = new ArrayList<>();
+        for (Record record : records) {
+            // A null MX ("MX 0 .", RFC 7505) is a domain explicitly declaring it accepts NO
+            // mail - common on parked/for-sale domains. Counting its "." target as a mail
+            // host made every such domain look mail-enabled (e.g. typosquat MX findings).
+            if (record instanceof MXRecord mx && !mx.getTarget().equals(Name.root)) {
+                targets.add(mx.getTarget().toString(true));
+            }
+        }
+        return List.copyOf(targets);
+    }
+
+    /**
+     * Runs {@code lookup} for every host on a bounded pool. A host whose lookup throws or
+     * overruns {@link #PER_HOST_WAIT} is UNKNOWN - never ABSENT: we did not hear back, which says
+     * nothing about the name. A FOUND answer whose parse came back null (a CNAME query answered
+     * with something other than a CNAME record) is treated as ABSENT.
+     */
+    private <T> Map<String, HostAnswer<T>> batch(Collection<String> hostnames, Function<String, HostAnswer<T>> lookup) {
         if (hostnames.isEmpty()) {
             return Map.of();
         }
         ExecutorService pool = Executors.newFixedThreadPool(Math.min(POOL_SIZE, hostnames.size()));
         try {
-            Map<String, Future<List<String>>> futures = new LinkedHashMap<>();
+            Map<String, Future<HostAnswer<T>>> futures = new LinkedHashMap<>();
             for (String hostname : hostnames) {
-                futures.put(hostname, pool.submit(() -> resolveOne(hostname)));
+                futures.put(hostname, pool.submit(() -> lookup.apply(hostname)));
             }
-            Map<String, List<String>> results = new LinkedHashMap<>();
-            for (Map.Entry<String, Future<List<String>>> entry : futures.entrySet()) {
+            Map<String, HostAnswer<T>> results = new LinkedHashMap<>();
+            for (Map.Entry<String, Future<HostAnswer<T>>> entry : futures.entrySet()) {
+                HostAnswer<T> answer;
                 try {
-                    results.put(entry.getKey(), entry.getValue().get(PER_LOOKUP_TIMEOUT.toSeconds(), TimeUnit.SECONDS));
+                    answer = entry.getValue().get(PER_HOST_WAIT.toMillis(), TimeUnit.MILLISECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    answer = HostAnswer.unknown();
                 } catch (Exception e) {
-                    results.put(entry.getKey(), List.of());
+                    answer = HostAnswer.unknown();
                 }
+                if (answer == null || (answer.isFound() && answer.value() == null)) {
+                    answer = answer == null ? HostAnswer.unknown() : HostAnswer.absent();
+                }
+                results.put(entry.getKey(), answer);
             }
             return results;
         } finally {
             pool.shutdownNow();
-        }
-    }
-
-    /**
-     * Resolves CNAME targets for a batch of hostnames, same bounded-pool
-     * shape as {@link #resolveAll}. Most hostnames have no CNAME at all
-     * (plain A/AAAA records) - those simply come back absent from the map,
-     * not as an error.
-     */
-    public Map<String, String> resolveCnames(Collection<String> hostnames) {
-        if (hostnames.isEmpty()) {
-            return Map.of();
-        }
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(POOL_SIZE, hostnames.size()));
-        try {
-            Map<String, Future<String>> futures = new LinkedHashMap<>();
-            for (String hostname : hostnames) {
-                futures.put(hostname, pool.submit(() -> resolveCnameOne(hostname)));
-            }
-            Map<String, String> results = new LinkedHashMap<>();
-            for (Map.Entry<String, Future<String>> entry : futures.entrySet()) {
-                try {
-                    String cname = entry.getValue().get(PER_LOOKUP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-                    if (cname != null) {
-                        results.put(entry.getKey(), cname);
-                    }
-                } catch (Exception ignored) {
-                    // no CNAME, timed out, or resolution failed - treated the same as "no CNAME".
-                }
-            }
-            return results;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    /**
-     * Resolves NS records for a batch of hostnames, same bounded-pool shape
-     * as {@link #resolveAll}. Most subdomains have none at all - independent
-     * NS delegation is deliberate and relatively rare (a subdomain handed
-     * off to its own separately-hosted zone, e.g. for a third-party SaaS
-     * integration or organizational separation) - those simply come back
-     * absent from the map, not as an error.
-     */
-    public Map<String, List<String>> resolveNameServers(Collection<String> hostnames) {
-        if (hostnames.isEmpty()) {
-            return Map.of();
-        }
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(POOL_SIZE, hostnames.size()));
-        try {
-            Map<String, Future<List<String>>> futures = new LinkedHashMap<>();
-            for (String hostname : hostnames) {
-                futures.put(hostname, pool.submit(() -> resolveNsOne(hostname)));
-            }
-            Map<String, List<String>> results = new LinkedHashMap<>();
-            for (Map.Entry<String, Future<List<String>>> entry : futures.entrySet()) {
-                try {
-                    List<String> ns = entry.getValue().get(PER_LOOKUP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-                    if (!ns.isEmpty()) {
-                        results.put(entry.getKey(), ns);
-                    }
-                } catch (Exception ignored) {
-                    // no NS records, timed out, or resolution failed - treated the same as "no NS delegation".
-                }
-            }
-            return results;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    /**
-     * Resolves MX target hostnames for a batch of domains, same bounded-pool shape as
-     * {@link #resolveAll}. Most typosquat candidates have none at all (a resolving domain with no
-     * mail routing configured) - those simply come back absent from the map, not as an error.
-     */
-    public Map<String, List<String>> resolveMxHosts(Collection<String> hostnames) {
-        if (hostnames.isEmpty()) {
-            return Map.of();
-        }
-        ExecutorService pool = Executors.newFixedThreadPool(Math.min(POOL_SIZE, hostnames.size()));
-        try {
-            Map<String, Future<List<String>>> futures = new LinkedHashMap<>();
-            for (String hostname : hostnames) {
-                futures.put(hostname, pool.submit(() -> resolveMxOne(hostname)));
-            }
-            Map<String, List<String>> results = new LinkedHashMap<>();
-            for (Map.Entry<String, Future<List<String>>> entry : futures.entrySet()) {
-                try {
-                    List<String> mx = entry.getValue().get(PER_LOOKUP_TIMEOUT.toSeconds(), TimeUnit.SECONDS);
-                    if (!mx.isEmpty()) {
-                        results.put(entry.getKey(), mx);
-                    }
-                } catch (Exception ignored) {
-                    // no MX records, timed out, or resolution failed - treated the same as "no mail routing".
-                }
-            }
-            return results;
-        } finally {
-            pool.shutdownNow();
-        }
-    }
-
-    private List<String> resolveMxOne(String hostname) {
-        List<String> primary = mxRecords(hostname, resolver);
-        if (!primary.isEmpty() || systemResolver == null) {
-            return primary;
-        }
-        return mxRecords(hostname, systemResolver);
-    }
-
-    private List<String> mxRecords(String hostname, Resolver r) {
-        try {
-            Lookup lookup = new Lookup(hostname, Type.MX);
-            lookup.setResolver(r);
-            Record[] records = lookup.run();
-            if (records == null) {
-                return List.of();
-            }
-            List<String> targets = new ArrayList<>();
-            for (Record record : records) {
-                // A null MX ("MX 0 .", RFC 7505) is a domain explicitly declaring it accepts NO
-                // mail - common on parked/for-sale domains. Counting its "." target as a mail
-                // host made every such domain look mail-enabled (e.g. typosquat MX findings).
-                if (record instanceof MXRecord mx && !mx.getTarget().equals(Name.root)) {
-                    targets.add(mx.getTarget().toString(true));
-                }
-            }
-            return targets;
-        } catch (Exception e) {
-            return List.of();
-        }
-    }
-
-    private List<String> resolveNsOne(String hostname) {
-        List<String> primary = nsRecords(hostname, resolver);
-        if (!primary.isEmpty() || systemResolver == null) {
-            return primary;
-        }
-        return nsRecords(hostname, systemResolver);
-    }
-
-    private List<String> nsRecords(String hostname, Resolver r) {
-        try {
-            Lookup lookup = new Lookup(hostname, Type.NS);
-            lookup.setResolver(r);
-            Record[] records = lookup.run();
-            if (records == null) {
-                return List.of();
-            }
-            List<String> nameservers = new ArrayList<>();
-            for (Record record : records) {
-                if (record instanceof NSRecord ns) {
-                    nameservers.add(ns.getTarget().toString(true));
-                }
-            }
-            return nameservers;
-        } catch (Exception e) {
-            return List.of();
-        }
-    }
-
-    private String resolveCnameOne(String hostname) {
-        String primary = cnameRecord(hostname, resolver);
-        if (primary != null || systemResolver == null) {
-            return primary;
-        }
-        return cnameRecord(hostname, systemResolver);
-    }
-
-    private String cnameRecord(String hostname, Resolver r) {
-        try {
-            Lookup lookup = new Lookup(hostname, Type.CNAME);
-            lookup.setResolver(r);
-            Record[] records = lookup.run();
-            if (records == null || records.length == 0) {
-                return null;
-            }
-            return ((CNAMERecord) records[0]).getTarget().toString(true);
-        } catch (Exception e) {
-            return null;
-        }
-    }
-
-    private List<String> resolveOne(String hostname) {
-        List<String> ips = new ArrayList<>(queryAddresses(hostname, Type.A));
-        ips.addAll(queryAddresses(hostname, Type.AAAA));
-        if (!ips.isEmpty() || systemResolver == null) {
-            return ips;
-        }
-        // Direct-to-1.1.1.1 came back with nothing for both record types - see this class's own
-        // doc comment: that's ambiguous between "really nothing here" and "that query got eaten
-        // in transit", so it's worth one more attempt against this environment's own resolver
-        // before concluding the host is unreachable.
-        List<String> fallbackIps = new ArrayList<>(addressRecords(hostname, Type.A, systemResolver));
-        fallbackIps.addAll(addressRecords(hostname, Type.AAAA, systemResolver));
-        return fallbackIps;
-    }
-
-    private List<String> queryAddresses(String hostname, int type) {
-        return addressRecords(hostname, type, resolver);
-    }
-
-    private List<String> addressRecords(String hostname, int type, Resolver r) {
-        try {
-            Lookup lookup = new Lookup(hostname, type);
-            lookup.setResolver(r);
-            Record[] records = lookup.run();
-            if (records == null) {
-                return List.of();
-            }
-            List<String> ips = new ArrayList<>();
-            for (Record record : records) {
-                if (record instanceof ARecord a) {
-                    ips.add(a.getAddress().getHostAddress());
-                } else if (record instanceof AAAARecord aaaa) {
-                    ips.add(aaaa.getAddress().getHostAddress());
-                }
-            }
-            return ips;
-        } catch (Exception e) {
-            return List.of();
         }
     }
 }

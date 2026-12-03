@@ -25,13 +25,20 @@ class SpfWalkerTest {
     private static final class FakeResolver implements SpfWalker.TxtLookup {
         final AtomicInteger queries = new AtomicInteger();
         final Map<String, List<String>> zone = new HashMap<>();
+        /** Names whose lookup gets no answer from any resolver (SERVFAIL/timeout). */
+        final java.util.Set<String> failing = new java.util.HashSet<>();
+        final List<String> asked = new ArrayList<>();
         java.util.function.Function<String, List<String>> fallback = name -> List.of();
 
         @Override
-        public List<String> txt(String name) {
+        public SpfWalker.TxtAnswer txt(String name) {
             queries.incrementAndGet();
+            asked.add(name);
+            if (failing.contains(name)) {
+                return SpfWalker.TxtAnswer.FAILED;
+            }
             List<String> known = zone.get(name);
-            return known != null ? known : fallback.apply(name);
+            return SpfWalker.TxtAnswer.of(known != null ? known : fallback.apply(name));
         }
     }
 
@@ -209,5 +216,62 @@ class SpfWalkerTest {
 
         assertThat(dangling).containsExactly("gone.example");
         assertThat(resolver.queries.get()).isEqualTo(1);
+    }
+
+    /**
+     * A macro include ({@code %{ir}.%{v}...}) names nothing until a message is evaluated: looking up
+     * the literal text asks for a name that cannot exist, which reported it as a HIGH dangling
+     * include. It is skipped - not queried, not dangling.
+     */
+    @Test
+    void macroInclude_isNotQueriedNorReportedDangling() {
+        FakeResolver resolver = new FakeResolver();
+
+        SpfWalker.IncludeCheck check = SpfWalker.checkIncludes(
+                List.of("v=spf1 include:%{ir}.%{v}.%{d}.spf.example.net -all"), resolver);
+
+        assertThat(check.dangling()).isEmpty();
+        assertThat(check.unknown()).isEmpty();
+        assertThat(resolver.queries.get()).isZero();
+    }
+
+    /** A real evaluator still spends a lookup on it, so the macro include counts toward the limit - it just isn't followed. */
+    @Test
+    void macroInclude_countsTowardTheLookupLimit_butIsNotFollowed() {
+        FakeResolver resolver = new FakeResolver();
+        resolver.zone.put("example.com", List.of("v=spf1 include:%{ir}.%{v}.%{d}.spf.example.net redirect=%{d}.example.org"));
+
+        SpfWalker.Result result = SpfWalker.walk("example.com", resolver);
+
+        assertThat(result.lookupCount()).isEqualTo(2);
+        assertThat(resolver.asked).containsExactly("example.com");
+        assertThat(result.incomplete()).isFalse();
+    }
+
+    /** SERVFAIL on an include target is not "publishes no SPF" - it is unknown, never dangling. */
+    @Test
+    void unansweredInclude_isUnknownNotDangling() {
+        FakeResolver resolver = new FakeResolver();
+        resolver.failing.add("flaky.example");
+
+        SpfWalker.IncludeCheck check = SpfWalker.checkIncludes(
+                List.of("v=spf1 include:flaky.example include:gone.example -all"), resolver);
+
+        assertThat(check.dangling()).containsExactly("gone.example");
+        assertThat(check.unknown()).containsExactly("flaky.example");
+    }
+
+    /** An unresolved subtree leaves the count a lower bound, flagged so "within the limit" is not concluded from it. */
+    @Test
+    void unansweredLookupInTheWalk_marksItIncomplete() {
+        FakeResolver resolver = new FakeResolver();
+        resolver.zone.put("example.com", List.of("v=spf1 include:flaky.example -all"));
+        resolver.failing.add("flaky.example");
+
+        SpfWalker.Result result = SpfWalker.walk("example.com", resolver);
+
+        assertThat(result.lookupCount()).isEqualTo(1);
+        assertThat(result.incomplete()).isTrue();
+        assertThat(result.truncated()).isFalse();
     }
 }

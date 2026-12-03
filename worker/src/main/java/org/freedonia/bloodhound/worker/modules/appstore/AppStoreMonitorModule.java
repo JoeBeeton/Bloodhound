@@ -6,11 +6,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import org.freedonia.bloodhound.common.findings.RawFinding;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 import org.freedonia.bloodhound.common.scanmodule.ModuleResult;
 import org.freedonia.bloodhound.common.scanmodule.ScanContext;
 import org.freedonia.bloodhound.common.scanmodule.ScanModule;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
 import org.freedonia.bloodhound.common.scanmodule.ScanTier;
+import org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
@@ -26,10 +28,15 @@ import org.springframework.stereotype.Component;
  * <p>Root hostname only, same scope as {@code TYPOSQUAT_MONITOR} (a lookalike app is a property of
  * the brand, not of any one subdomain) - never fanned out across subdomains.
  *
- * <p>Brand term is the hostname's first label only (e.g. "example" from "example.co.uk", "monzo" from
- * "monzo.com") - deliberately simpler than PermutationGenerator/BucketNameGenerator's own
- * multi-label stem (which exists specifically for bucket/permutation naming conventions): an app
- * store listing's title uses the brand's actual word, not a hyphen-joined domain-label stem.
+ * <p>Brand term is the organizational domain's own label (e.g. "example" from "example.co.uk" and
+ * from "app.example.com") - an app store listing's title uses the brand's actual word, not a
+ * domain-label stem or a sub-domain's service name.
+ *
+ * <p>A store whose search fails is skipped for the run, but the run then says so: its listings are
+ * simply missing, and without {@link UnevaluatedRules} every open BRAND_IMPERSONATING_APP_DETECTED
+ * from that store was resolved and re-created by the next good run. The rule is listed rule-wide
+ * rather than per store host because an app's asset falls back to "STORE: appId" when it has no
+ * URL, which no host scope would match.
  */
 @Component
 public class AppStoreMonitorModule implements ScanModule {
@@ -71,8 +78,19 @@ public class AppStoreMonitorModule implements ScanModule {
         }
 
         List<AppResult> results = new ArrayList<>();
-        results.addAll(capped(fetchApple(brandTerm)));
-        results.addAll(capped(fetchGooglePlay(brandTerm)));
+        List<String> failedStores = new ArrayList<>();
+        List<AppResult> apple = fetchApple(brandTerm);
+        if (apple == null) {
+            failedStores.add("APPLE");
+        } else {
+            results.addAll(capped(apple));
+        }
+        List<AppResult> googlePlay = fetchGooglePlay(brandTerm);
+        if (googlePlay == null) {
+            failedStores.add("GOOGLE_PLAY");
+        } else {
+            results.addAll(capped(googlePlay));
+        }
 
         List<RawFinding> findings = AppStoreDecisionLogic.decide(context.hostname(), brandTerm, results);
 
@@ -90,24 +108,30 @@ public class AppStoreMonitorModule implements ScanModule {
         rawMetadata.put("brandTerm", brandTerm);
         rawMetadata.put("resultsChecked", results.size());
         rawMetadata.put("results", resultMetadata);
+        if (!failedStores.isEmpty()) {
+            rawMetadata.put("failedStores", failedStores);
+            rawMetadata.put(UnevaluatedRules.METADATA_KEY, List.of(AppStoreDecisionLogic.RULE_ID));
+        }
         return new ModuleResult(findings, rawMetadata);
     }
 
+    /** @return null when the search failed - not the same as a search that found nothing. */
     private List<AppResult> fetchApple(String searchTerm) {
         try {
             return appleClient.parse(appleClient.fetchRaw(searchTerm));
         } catch (Exception e) {
             log.warn("Apple App Store search failed, skipping this run: {}", e.toString());
-            return List.of();
+            return null;
         }
     }
 
+    /** @return null when the search failed - not the same as a search that found nothing. */
     private List<AppResult> fetchGooglePlay(String searchTerm) {
         try {
             return googlePlayClient.parse(googlePlayClient.fetchRaw(searchTerm));
         } catch (Exception e) {
             log.warn("Google Play search failed, skipping this run: {}", e.toString());
-            return List.of();
+            return null;
         }
     }
 
@@ -115,9 +139,16 @@ public class AppStoreMonitorModule implements ScanModule {
         return results.size() > MAX_RESULTS_PER_STORE ? results.subList(0, MAX_RESULTS_PER_STORE) : results;
     }
 
-    /** Null (skip entirely) for a too-short first label - same floor PermutationGenerator/BucketNameGenerator already use for their own stems, to avoid an absurdly broad single/double-character search. */
+    /**
+     * The organizational domain's own label (PSL split, see RegistrableDomains) - "example" for
+     * app.example.com, where the old first-label split searched the stores for "app". Null (skip
+     * entirely) for a too-short label - same floor PermutationGenerator/BucketNameGenerator already
+     * use for their own stems, to avoid an absurdly broad single/double-character search.
+     */
     static String brandTerm(String hostname) {
-        String first = hostname.toLowerCase(Locale.ROOT).split("\\.")[0];
+        String first = RegistrableDomains.organizationalSplit(hostname)
+                .map(RegistrableDomains.Split::label)
+                .orElse(hostname.toLowerCase(Locale.ROOT).split("\\.")[0]);
         return first.length() >= MIN_BRAND_TERM_LENGTH ? first : null;
     }
 }

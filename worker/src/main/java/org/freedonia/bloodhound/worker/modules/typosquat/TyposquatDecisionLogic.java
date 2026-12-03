@@ -192,7 +192,11 @@ public final class TyposquatDecisionLogic {
     static List<RawFinding> decide(List<TyposquatChecker.CheckedCandidate> checked, Instant now) {
         List<RawFinding> findings = new ArrayList<>();
         for (TyposquatChecker.CheckedCandidate candidate : checked) {
-            if (candidate.resolvedIps().isEmpty()
+            // A candidate this run could not evaluate (a lookup it depended on got no answer)
+            // reports nothing; TyposquatMonitorModule lists it as unevaluated so its open findings
+            // are left alone rather than resolved.
+            if (!candidate.evaluated()
+                    || candidate.resolvedIps().isEmpty()
                     || candidate.wildcardArtifact()
                     || candidate.disposition() == Disposition.BRAND_CONTROLLED) {
                 continue;

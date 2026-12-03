@@ -26,6 +26,13 @@ import org.springframework.stereotype.Service;
  * the existing reconciliation logic in ResultIngestionService/FindingReconciler
  * closes it exactly like it already does for every real scan module's
  * findings.
+ *
+ * <p>The compound finding's affected_asset is the engine's host key (see
+ * {@link AssetHostKey}), so FindingReconciler's (rule_id, affected_asset)
+ * dedup re-touches an open compound finding as long as the same pattern
+ * still fires on the same host, however its contributing findings' own
+ * assets are shaped. The contributing findings in the evidence keep their
+ * original assets.
  */
 @Service
 public class CompoundRiskAnalysisService {

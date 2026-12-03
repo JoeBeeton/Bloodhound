@@ -11,6 +11,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
@@ -89,6 +90,26 @@ public class FindingRepository {
                 targetId,
                 moduleType,
                 scanScope);
+    }
+
+    /**
+     * Every active target's open, whole-target (scan_scope IS NULL) findings of one module, keyed
+     * by target - what the CVE/EOL correlation schedulers compare their freshly derived findings
+     * against to spot findings whose fingerprint has gone (see StaleSynthesizedFindings). Backed
+     * by V130's partial index on open findings by module.
+     */
+    public Map<UUID, List<OpenFindingKey>> findOpenKeysByModuleForActiveTargets(String moduleType) {
+        Map<UUID, List<OpenFindingKey>> byTarget = new java.util.LinkedHashMap<>();
+        jdbc.query(
+                "SELECT f.target_id, f.id, f.rule_id, f.affected_asset FROM findings f "
+                        + "JOIN targets t ON t.id = f.target_id "
+                        + "WHERE f.module_type = ? AND f.status = 'OPEN' AND f.scan_scope IS NULL AND t.is_active = true",
+                rs -> {
+                    byTarget.computeIfAbsent(UUID.fromString(rs.getString("target_id")), id -> new java.util.ArrayList<>())
+                            .add(KEY_MAPPER.mapRow(rs, 0));
+                },
+                moduleType);
+        return byTarget;
     }
 
     public void insert(UUID scanRunId, UUID targetId, String moduleType, String scanScope, FindingPayload payload) {
@@ -346,12 +367,23 @@ public class FindingRepository {
         appendInClause(sql, args, "f.severity", severity);
         appendInClause(sql, args, "f.category", category);
         if (affectedAsset != null) {
-            sql.append(" AND f.affected_asset = ?");
+            // Exact match, plus that asset's "asset (label)" findings: TECH_*, breach and botnet
+            // findings carry a per-technology/breach/IP label so each is its own finding, and the
+            // subdomain detail page filters on the bare hostname - without this those findings
+            // would vanish from the host they are about.
+            sql.append(" AND (f.affected_asset = ? OR f.affected_asset LIKE ? ESCAPE '\\')");
             args.add(affectedAsset);
+            args.add(labelledAssetPattern(affectedAsset));
         }
         appendSearchClause(sql, args, search);
         sql.append(" AND f.status = ?");
         args.add(status != null ? status : "OPEN");
+    }
+
+    /** LIKE pattern for {@code asset (anything)}, with the asset's own LIKE wildcards escaped. */
+    static String labelledAssetPattern(String asset) {
+        String escaped = asset.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_");
+        return escaped + " (%";
     }
 
     /**
@@ -664,7 +696,9 @@ public class FindingRepository {
 
     /** {@code vendor} is the WAF product nuclei's waf-detect template identified (e.g. "cloudflare"), or null if
      * either no WAF was detected or this host hasn't been scanned by nuclei at all - {@code scanned}
-     * disambiguates those two, see {@link #findWafStatusByTarget}. */
+     * disambiguates those two, see {@link #findWafStatusByTarget}. When waf-detect matched more
+     * than one vendor on a host (a CDN WAF in front of an origin WAF, or two signatures for one
+     * product), {@code vendor} lists them all, sorted and comma-separated ("akamai, cloudflare"). */
     public record WafStatus(String vendor, boolean scanned) {}
 
     /**
@@ -680,32 +714,60 @@ public class FindingRepository {
      * clean"; accepted as a good-enough approximation, same tradeoff this codebase already makes
      * for several other "no direct signal, use a strong correlate instead" cases (see
      * WHOIS_REGISTRANT_CHANGED's privacy-redaction note, for one). {@code vendor} comes
-     * specifically from {@code NUCLEI_waf-detect}'s {@code matcherName} evidence key - see
-     * NucleiFindingMapper's own comment for why that key (not something waf-detect-specific) is
-     * where the vendor name lives.
+     * specifically from {@code NUCLEI_waf-detect}'s matcher names - see NucleiFindingMapper's own
+     * comment for why those keys (not something waf-detect-specific) are where vendor names live.
+     * Every vendor across every open waf-detect finding of the host is reported, not whichever row
+     * the query happened to return last.
      */
     public Map<String, WafStatus> findWafStatusByTarget(UUID targetId) {
-        Map<String, String> vendorByHost = new HashMap<>();
+        Map<String, Set<String>> vendorsByHost = new HashMap<>();
         Set<String> scannedHosts = new HashSet<>();
         jdbc.query(
-                "SELECT scan_scope, rule_id, evidence->>'matcherName' AS vendor FROM findings "
+                "SELECT scan_scope, rule_id, evidence->>'matcherName' AS vendor, "
+                        + "evidence->'matcherNames' AS vendors FROM findings "
                         + "WHERE target_id = ? AND status = 'OPEN' AND rule_id LIKE 'NUCLEI_%' AND scan_scope IS NOT NULL",
                 rs -> {
                     String host = rs.getString("scan_scope");
                     scannedHosts.add(host);
                     if ("NUCLEI_waf-detect".equals(rs.getString("rule_id"))) {
-                        String vendor = rs.getString("vendor");
-                        if (vendor != null && !vendor.isBlank()) {
-                            vendorByHost.put(host, vendor);
-                        }
+                        vendorsByHost
+                                .computeIfAbsent(host, k -> new TreeSet<>())
+                                .addAll(wafVendors(rs.getString("vendors"), rs.getString("vendor")));
                     }
                 },
                 targetId);
         Map<String, WafStatus> result = new HashMap<>();
         for (String host : scannedHosts) {
-            result.put(host, new WafStatus(vendorByHost.get(host), true));
+            result.put(host, new WafStatus(joinVendors(vendorsByHost.get(host)), true));
         }
         return result;
+    }
+
+    /**
+     * The vendors one waf-detect finding names: its {@code matcherNames} JSON array, or for a row
+     * written before NucleiFindingMapper merged matchers, its single {@code matcherName}.
+     */
+    List<String> wafVendors(String matcherNamesJson, String matcherName) {
+        List<String> vendors = new ArrayList<>();
+        if (matcherNamesJson != null && !matcherNamesJson.isBlank()) {
+            try {
+                for (com.fasterxml.jackson.databind.JsonNode n : objectMapper.readTree(matcherNamesJson)) {
+                    if (n.isTextual() && !n.asText().isBlank()) {
+                        vendors.add(n.asText().trim());
+                    }
+                }
+            } catch (com.fasterxml.jackson.core.JsonProcessingException e) {
+                // Malformed evidence: fall through to the single name.
+            }
+        }
+        if (vendors.isEmpty() && matcherName != null && !matcherName.isBlank()) {
+            vendors.add(matcherName.trim());
+        }
+        return vendors;
+    }
+
+    static String joinVendors(Set<String> vendors) {
+        return vendors == null || vendors.isEmpty() ? null : String.join(", ", new TreeSet<>(vendors));
     }
 
     /** One row per open TLS-category finding for a hostname - the input to TlsGradeCalculator. Only the evidence keys the calculator actually needs are pulled out via ->> (same precedent as findWafStatusByTarget's own matcherName extraction) rather than deserializing the whole evidence blob. */

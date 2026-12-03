@@ -17,11 +17,13 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -269,23 +271,27 @@ public class ExposedPathFetcher {
         ProbeResponse baseline =
                 probe(hostname, "/__bloodhound_probe_nonexistent_" + UUID.randomUUID() + "__", "GET", null, null, false);
 
-        Map<String, ProbeResponse> responses = new ConcurrentHashMap<>();
+        String baselineBody = baseline.body();
+        Map<String, ExposedPathDecisionLogic.CandidateSearch> searches = new ConcurrentHashMap<>();
         ExecutorService pool = Executors.newFixedThreadPool(PARALLELISM);
         try {
             List<Future<?>> futures = new ArrayList<>();
             for (ExposureProbeSpec spec : CATALOG) {
-                futures.add(pool.submit(() -> responses.put(spec.ruleId(), fetchFirstMatch(hostname, spec))));
+                futures.add(pool.submit(() -> searches.put(spec.ruleId(), searchCandidates(hostname, spec, baselineBody))));
             }
             for (Future<?> f : futures) {
                 try {
                     f.get(30, TimeUnit.SECONDS);
                 } catch (Exception ignored) {
-                    // leaves that probe's entry absent from the map; decision logic treats a missing entry as "no finding"
+                    // leaves that probe's entry absent - reported as inconclusive below, not as "no finding"
                 }
             }
         } finally {
             pool.shutdownNow();
         }
+        // Snapshot before reading: a task interrupted by shutdownNow() can still finish and write
+        // after this point, and must not change a result decision logic is already reading.
+        CollectedSearches collected = collect(CATALOG, Map.copyOf(searches));
 
         String redisResponse = probeRedis(hostname);
         ScriptProbeResults scriptProbes = fetchScriptRelatedCandidates(hostname);
@@ -294,8 +300,38 @@ public class ExposedPathFetcher {
         String vncResponse = probeVnc(hostname);
         String snmpResponse = probeSnmp(hostname);
         return new ExposedPathFetchResult(
-                baseline, responses, redisResponse, scriptProbes.sourceMapResponses(), jdwpResponses,
-                rabbitMqResponse, vncResponse, snmpResponse, scriptProbes.scriptBodyResponses());
+                baseline, collected.responses(), redisResponse, scriptProbes.sourceMapResponses(), jdwpResponses,
+                rabbitMqResponse, vncResponse, snmpResponse, scriptProbes.scriptBodyResponses(),
+                collected.inconclusiveRules());
+    }
+
+    /** The per-rule responses and the rules that could not be judged - see {@link #collect}. */
+    record CollectedSearches(Map<String, ProbeResponse> responses, Set<String> inconclusiveRules) {}
+
+    /**
+     * Folds the finished candidate searches into the fetch result. A spec with no finished search
+     * (its task timed out or threw) is inconclusive rather than silently "no finding", and so is a
+     * default-port rule that matched nothing while a candidate got no response at all: the
+     * baseline just proved this host answers HTTP(S) on that port, so a candidate with no answer
+     * is a timeout/reset, not "nothing there". On an alt port a refused or filtered connection is
+     * the normal "service not exposed" answer and stays an ordinary negative.
+     */
+    static CollectedSearches collect(
+            List<ExposureProbeSpec> catalog, Map<String, ExposedPathDecisionLogic.CandidateSearch> finished) {
+        Map<String, ProbeResponse> responses = new HashMap<>();
+        Set<String> inconclusiveRules = new TreeSet<>();
+        for (ExposureProbeSpec spec : catalog) {
+            ExposedPathDecisionLogic.CandidateSearch search = finished.get(spec.ruleId());
+            if (search == null) {
+                inconclusiveRules.add(spec.ruleId());
+                continue;
+            }
+            responses.put(spec.ruleId(), search.response());
+            if (!search.positive() && search.transportFailures() > 0 && spec.altPort() == null) {
+                inconclusiveRules.add(spec.ruleId());
+            }
+        }
+        return new CollectedSearches(Map.copyOf(responses), Set.copyOf(inconclusiveRules));
     }
 
     /** Same-host {@code <script src>} URLs referenced by the homepage, capped and bounded - the input to EXPOSURE_JS_SOURCE_MAP. */
@@ -387,17 +423,21 @@ public class ExposedPathFetcher {
         }
     }
 
-    private ProbeResponse fetchFirstMatch(String hostname, ExposureProbeSpec spec) {
-        ProbeResponse last = ProbeResponse.unreachable();
-        for (String path : spec.paths()) {
-            ProbeResponse r = probe(
-                    hostname, path, spec.method(), spec.postBody(), spec.altPort(), spec.altPortHttps(), spec.skipBody());
-            if (r.status() == 200) {
-                return r;
-            }
-            last = r;
-        }
-        return last;
+    /**
+     * Walks the spec's candidate paths until one matches the rule's own signature - see
+     * {@link ExposedPathDecisionLogic#firstPositive} for why a plain 200 is not enough to stop.
+     * Each request still goes through probe()'s rate limiter, so trying more candidates on a
+     * catch-all host spreads out in time rather than bursting.
+     */
+    private ExposedPathDecisionLogic.CandidateSearch searchCandidates(
+            String hostname, ExposureProbeSpec spec, String baselineBody) {
+        return ExposedPathDecisionLogic.firstPositive(
+                spec.ruleId(),
+                spec.paths(),
+                baselineBody,
+                path -> probe(
+                        hostname, path, spec.method(), spec.postBody(), spec.altPort(), spec.altPortHttps(),
+                        spec.skipBody()));
     }
 
     private ProbeResponse probe(
@@ -479,7 +519,8 @@ public class ExposedPathFetcher {
                     response.headers().firstValue("content-type").orElse(null),
                     contentLength(response),
                     "",
-                    uri.toString());
+                    uri.toString(),
+                    response.headers().firstValue("location").orElse(null));
         }
 
         HttpResponse<InputStream> response = SafeHttpGet.send(
@@ -491,7 +532,8 @@ public class ExposedPathFetcher {
         }
         String body = new String(buf, 0, read, StandardCharsets.UTF_8);
         return new ProbeResponse(
-                response.statusCode(), response.headers().firstValue("content-type").orElse(null), (long) read, body, uri.toString());
+                response.statusCode(), response.headers().firstValue("content-type").orElse(null), (long) read, body,
+                uri.toString(), response.headers().firstValue("location").orElse(null));
     }
 
     private Long contentLength(HttpResponse<?> response) {

@@ -13,9 +13,12 @@ import java.net.http.HttpResponse;
 import java.net.http.HttpTimeoutException;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Predicate;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ScheduledFuture;
@@ -360,6 +363,64 @@ public final class SafeHttpGet {
                 SafeHttpGet::requireSafeHost);
     }
 
+    /** One response along a redirect chain: the URL that was requested, its status, and its headers exactly as received (every value of a repeated header kept). */
+    public record Hop(URI uri, int status, HttpHeaders headers) {}
+
+    /**
+     * What {@link #getFollowingOnly} saw. {@code hops} is every response actually received, in
+     * order; {@code lastResponse} is the last of them (with its body). {@code unfollowedRedirect} is
+     * the resolved Location of that last response when it was a redirect the caller's policy
+     * declined to follow - never requested, so no SSRF check was needed or made for it - and null
+     * otherwise. {@code redirectLimitReached} says the chain was still redirecting (to a URL the
+     * policy would have followed) when the hop budget ran out.
+     */
+    public record HopChain<T>(
+            HttpResponse<T> lastResponse, List<Hop> hops, URI unfollowedRedirect, boolean redirectLimitReached) {}
+
+    /**
+     * A redirect-following GET that follows only the redirects {@code follow} accepts and hands back
+     * the whole chain instead of just the final page. Built for checks whose answer depends on WHICH
+     * response is graded: HTTP_HEADERS must judge the scanned host's own response, and used to
+     * grade whatever page {@link #get} landed on, often a different host (apex to www, a
+     * third-party login page) whose headers and cookies were then reported as the scanned host's.
+     *
+     * <p>Unlike {@link #get}: a redirect the policy declines, a redirect with an unparseable
+     * Location and an exhausted hop budget all end the chain and return it rather than throwing -
+     * for this caller each is a description of the host, not a failed fetch. Every hop that IS
+     * requested gets the same per-hop SSRF check and the same single total deadline as {@link #get}.
+     *
+     * @param follow decides, per resolved redirect target, whether to request it
+     */
+    public static <T> HopChain<T> getFollowingOnly(
+            HttpClient client,
+            String url,
+            Duration requestTimeout,
+            Duration totalDeadline,
+            String userAgent,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            int maxRedirects,
+            Predicate<URI> follow)
+            throws IOException, InterruptedException {
+        return chase(client, url, requestTimeout, totalDeadline, userAgent, bodyHandler, maxRedirects,
+                SafeHttpGet::requireSafeHost, follow, false);
+    }
+
+    /** {@link #getFollowingOnly} with an injectable host check, for loopback tests (see {@link HostCheck}). */
+    static <T> HopChain<T> getFollowingOnly(
+            HttpClient client,
+            String url,
+            Duration requestTimeout,
+            Duration totalDeadline,
+            String userAgent,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            int maxRedirects,
+            Predicate<URI> follow,
+            HostCheck hostCheck)
+            throws IOException, InterruptedException {
+        return chase(client, url, requestTimeout, totalDeadline, userAgent, bodyHandler, maxRedirects,
+                hostCheck, follow, false);
+    }
+
     /** The per-hop host check - {@link #requireSafeHost} in production. A parameter only so the deadline tests can drive the real redirect loop against a loopback server, which the real check (correctly) refuses. */
     @FunctionalInterface
     interface HostCheck {
@@ -382,9 +443,41 @@ public final class SafeHttpGet {
             int maxRedirects,
             HostCheck hostCheck)
             throws IOException, InterruptedException {
-        long deadlineNanos = System.nanoTime() + totalDeadline.toNanos();
+        HopChain<T> chain = chase(
+                client, url, requestTimeout, totalDeadline, userAgent, bodyHandler, maxRedirects, hostCheck,
+                next -> true, true);
         Map<String, String> allHopHeaders = new LinkedHashMap<>();
+        for (Hop hop : chain.hops()) {
+            hop.headers().map().forEach((name, values) -> {
+                if (!values.isEmpty()) {
+                    allHopHeaders.put(name.toLowerCase(), values.get(0));
+                }
+            });
+        }
+        return new RedirectChainResult<>(chain.lastResponse(), allHopHeaders);
+    }
+
+    /**
+     * The loop itself. {@code strict} is the {@link #get} contract (exhausting the hop budget throws
+     * {@link TooManyRedirectsException}; a malformed Location propagates); non-strict is the
+     * {@link #getFollowingOnly} contract (both end the chain and return it).
+     */
+    private static <T> HopChain<T> chase(
+            HttpClient client,
+            String url,
+            Duration requestTimeout,
+            Duration totalDeadline,
+            String userAgent,
+            HttpResponse.BodyHandler<T> bodyHandler,
+            int maxRedirects,
+            HostCheck hostCheck,
+            Predicate<URI> follow,
+            boolean strict)
+            throws IOException, InterruptedException {
+        long deadlineNanos = System.nanoTime() + totalDeadline.toNanos();
+        List<Hop> hops = new ArrayList<>();
         String currentUrl = url;
+        HttpResponse<T> response = null;
         for (int hop = 0; hop <= maxRedirects; hop++) {
             URI uri = URI.create(currentUrl);
             hostCheck.require(uri.getHost());
@@ -393,26 +486,58 @@ public final class SafeHttpGet {
                     .header("User-Agent", userAgent)
                     .GET()
                     .build();
-            HttpResponse<T> response = sendBy(client, request, bodyHandler, deadlineNanos, totalDeadline);
-            response.headers().map().forEach((name, values) -> {
-                if (!values.isEmpty()) {
-                    allHopHeaders.put(name.toLowerCase(), values.get(0));
-                }
-            });
+            response = sendBy(client, request, bodyHandler, deadlineNanos, totalDeadline);
+            hops.add(new Hop(uri, response.statusCode(), response.headers()));
             int status = response.statusCode();
             if (status < 300 || status >= 400) {
-                return new RedirectChainResult<>(response, allHopHeaders);
+                return new HopChain<>(response, List.copyOf(hops), null, false);
             }
             Optional<String> location = response.headers().firstValue("location");
             if (location.isEmpty()) {
-                return new RedirectChainResult<>(response, allHopHeaders);
+                return new HopChain<>(response, List.copyOf(hops), null, false);
+            }
+            URI next;
+            try {
+                next = uri.resolve(location.get());
+            } catch (IllegalArgumentException e) {
+                if (strict) {
+                    if (response.body() instanceof InputStream redirectBody) {
+                        redirectBody.close();
+                    }
+                    throw e;
+                }
+                return new HopChain<>(response, List.copyOf(hops), null, false);
+            }
+            if (!follow.test(next)) {
+                return new HopChain<>(response, List.copyOf(hops), next, false);
+            }
+            if (hop == maxRedirects) {
+                break;
             }
             if (response.body() instanceof InputStream redirectBody) {
                 redirectBody.close();
             }
-            currentUrl = uri.resolve(location.get()).toString();
+            currentUrl = next.toString();
         }
-        throw new IOException("exceeded " + maxRedirects + " redirects following " + url);
+        if (strict) {
+            if (response != null && response.body() instanceof InputStream redirectBody) {
+                redirectBody.close();
+            }
+            throw new TooManyRedirectsException("exceeded " + maxRedirects + " redirects following " + url);
+        }
+        return new HopChain<>(response, List.copyOf(hops), null, true);
+    }
+
+    /**
+     * The redirect budget ran out. Its own type, not a bare IOException, because for some callers
+     * a redirect is an answer rather than a failure: MTA-STS (RFC 8461 3.3) fetches with a budget
+     * of zero, and a policy URL that redirects means "no valid policy" - a real finding - where a
+     * timeout means "could not tell". With a plain IOException the two were indistinguishable.
+     */
+    public static final class TooManyRedirectsException extends IOException {
+        public TooManyRedirectsException(String message) {
+            super(message);
+        }
     }
 
     /**

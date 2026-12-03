@@ -133,4 +133,24 @@ class PermutationGeneratorTest {
                 .collect(Collectors.toMap(
                         PermutationGenerator.Candidate::domain, PermutationGenerator.Candidate::permutationType, (a, b) -> a));
     }
+
+    /** The multi-part suffix stays whole: no "example.c0.uk"-style candidates eating the cap. */
+    @Test
+    void multiLabelSuffix_permutesOnlyTheRegistrableLabel() {
+        List<String> domains = PermutationGenerator.generate("example.co.uk").stream()
+                .map(PermutationGenerator.Candidate::domain)
+                .toList();
+
+        assertThat(domains).contains("exmple.co.uk", "examlpe.co.uk", "example.net", "example.org");
+        assertThat(domains).allSatisfy(d -> assertThat(d).satisfiesAnyOf(
+                x -> assertThat(x).endsWith(".co.uk"),
+                x -> assertThat(x).matches("[a-z0-9-]+\\.[a-z]+")));
+        assertThat(domains).noneMatch(d -> d.endsWith(".uk") && !d.endsWith(".co.uk"));
+    }
+
+    @Test
+    void subdomainTarget_generatesLookalikesOfTheBrandDomain() {
+        assertThat(PermutationGenerator.generate("app.example.com"))
+                .isEqualTo(PermutationGenerator.generate("example.com"));
+    }
 }

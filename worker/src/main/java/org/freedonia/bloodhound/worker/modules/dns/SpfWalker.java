@@ -36,10 +36,34 @@ final class SpfWalker {
 
     private static final Logger log = LoggerFactory.getLogger(SpfWalker.class);
 
-    /** Resolves a name's TXT records to their joined string values - {@code DnsRecordFetcher#queryTxt} in production. */
+    /**
+     * One name's TXT records as joined string values, plus whether any resolver actually answered.
+     * An unanswered lookup is never read as "this name publishes no SPF" - see
+     * {@link #checkIncludes} and {@link Result#incomplete()}.
+     */
+    record TxtAnswer(List<String> values, boolean answered) {
+        static final TxtAnswer FAILED = new TxtAnswer(List.of(), false);
+
+        static TxtAnswer of(List<String> values) {
+            return new TxtAnswer(values, true);
+        }
+    }
+
+    /** Resolves a name's TXT records - {@code DnsRecordFetcher#queryTxt} in production. */
     @FunctionalInterface
     interface TxtLookup {
-        List<String> txt(String name);
+        TxtAnswer txt(String name);
+    }
+
+    /**
+     * RFC 7208 7: a domain-spec containing a macro ({@code %{i}}, {@code %{ir}.%{v}._spf...}) is
+     * expanded per message, from the sending IP, the envelope sender and so on. Statically there
+     * is no name to look up - querying the literal text asks for a name that cannot exist, which
+     * is how {@code include:%{ir}.%{v}.%{d}.spf.example.net} came to be reported as a HIGH dangling
+     * include.
+     */
+    static boolean containsMacro(String domainSpec) {
+        return domainSpec.contains("%{");
     }
 
     /**
@@ -78,8 +102,22 @@ final class SpfWalker {
      *     an automatic fail)
      * @param truncated the walk stopped at a budget before visiting the whole tree, so {@code
      *     lookupCount} is a LOWER BOUND on the real figure, not the figure itself
+     * @param incomplete at least one TXT lookup in the tree went unanswered, so the subtree behind
+     *     it was not counted: {@code lookupCount} is again only a lower bound, and a "no ptr" or
+     *     "within the limit" conclusion cannot be drawn. Kept apart from {@code truncated}, which
+     *     is a finding in its own right (the tree is too big), whereas this is a measurement gap.
      */
-    record Result(int lookupCount, boolean usesPtrMechanism, boolean truncated) {}
+    record Result(int lookupCount, boolean usesPtrMechanism, boolean truncated, boolean incomplete) {
+        Result(int lookupCount, boolean usesPtrMechanism, boolean truncated) {
+            this(lookupCount, usesPtrMechanism, truncated, false);
+        }
+    }
+
+    /**
+     * @param dangling include targets that definitively publish no SPF record
+     * @param unknown include targets whose TXT lookup got no answer - neither dangling nor fine
+     */
+    record IncludeCheck(List<String> dangling, List<String> unknown) {}
 
     /** Mutable state for one walk: what has been visited and how much budget is left. */
     private static final class Walk {
@@ -91,6 +129,7 @@ final class SpfWalker {
         int lookupCount;
         boolean usesPtr;
         boolean truncated;
+        boolean incomplete;
 
         Walk(TxtLookup lookup, LongSupplier nanoClock) {
             this.lookup = lookup;
@@ -150,7 +189,10 @@ final class SpfWalker {
                     MAX_WALK_TIME.toSeconds(),
                     walk.lookupCount);
         }
-        return new Result(walk.lookupCount, walk.usesPtr, walk.truncated);
+        if (walk.incomplete) {
+            log.warn("SPF walk for {} could not resolve part of its include tree - lookup count is a lower bound", domain);
+        }
+        return new Result(walk.lookupCount, walk.usesPtr, walk.truncated, walk.incomplete);
     }
 
     private static void visit(Walk walk, String domain, int depth) {
@@ -160,7 +202,12 @@ final class SpfWalker {
         if (!walk.mayQuery()) {
             return;
         }
-        walk.lookup.txt(domain).stream()
+        TxtAnswer answer = walk.lookup.txt(domain);
+        if (!answer.answered()) {
+            walk.incomplete = true;
+            return;
+        }
+        answer.values().stream()
                 .filter(t -> t.toLowerCase(Locale.ROOT).startsWith("v=spf1"))
                 .findFirst()
                 .ifPresent(record -> visitMechanisms(walk, record, depth));
@@ -171,10 +218,10 @@ final class SpfWalker {
             String lower = term.toLowerCase(Locale.ROOT);
             if (lower.startsWith("include:")) {
                 walk.lookupCount++;
-                visit(walk, term.substring("include:".length()), depth + 1);
+                followUnlessMacro(walk, term.substring("include:".length()), depth);
             } else if (lower.startsWith("redirect=")) {
                 walk.lookupCount++;
-                visit(walk, term.substring("redirect=".length()), depth + 1);
+                followUnlessMacro(walk, term.substring("redirect=".length()), depth);
             } else if (lower.equals("a") || lower.startsWith("a:") || lower.startsWith("a/")) {
                 walk.lookupCount++;
             } else if (lower.equals("mx") || lower.startsWith("mx:") || lower.startsWith("mx/")) {
@@ -185,6 +232,16 @@ final class SpfWalker {
             } else if (lower.startsWith("exists:")) {
                 walk.lookupCount++;
             }
+        }
+    }
+
+    /**
+     * A macro target still costs a lookup when a receiver evaluates it (counted by the caller),
+     * but which name it looks up depends on the message, so there is no record here to follow.
+     */
+    private static void followUnlessMacro(Walk walk, String target, int depth) {
+        if (!containsMacro(target)) {
+            visit(walk, target, depth + 1);
         }
     }
 
@@ -201,9 +258,18 @@ final class SpfWalker {
      *
      * <p>Examines at most {@link #MAX_DANGLING_INCLUDE_CHECKS} distinct includes. Repeats of a
      * name already checked are skipped without a query (they used to be re-queried every time).
+     *
+     * <p>Only a resolver's definitive answer (NXDOMAIN, or TXT records none of which is SPF) makes
+     * an include dangling; an unanswered lookup lands in {@link IncludeCheck#unknown()} instead.
+     * Macro includes are skipped outright - see {@link #containsMacro}.
      */
     static List<String> findDanglingIncludes(List<String> txtRecords, TxtLookup lookup) {
+        return checkIncludes(txtRecords, lookup).dangling();
+    }
+
+    static IncludeCheck checkIncludes(List<String> txtRecords, TxtLookup lookup) {
         List<String> dangling = new ArrayList<>();
+        List<String> unknown = new ArrayList<>();
         Set<String> checked = new HashSet<>();
         for (String record : txtRecords) {
             if (!record.toLowerCase().startsWith("v=spf1")) {
@@ -212,6 +278,9 @@ final class SpfWalker {
             Matcher matcher = SPF_INCLUDE_PATTERN.matcher(record);
             while (matcher.find()) {
                 String includeDomain = matcher.group(1);
+                if (containsMacro(includeDomain)) {
+                    continue;
+                }
                 if (!checked.add(includeDomain)) {
                     continue;
                 }
@@ -219,15 +288,19 @@ final class SpfWalker {
                     log.warn(
                             "SPF record has more than {} include: mechanisms - dangling-include check stopped there",
                             MAX_DANGLING_INCLUDE_CHECKS);
-                    return dangling;
+                    return new IncludeCheck(dangling, unknown);
                 }
-                boolean hasSpf =
-                        lookup.txt(includeDomain).stream().anyMatch(t -> t.toLowerCase().startsWith("v=spf1"));
+                TxtAnswer answer = lookup.txt(includeDomain);
+                if (!answer.answered()) {
+                    unknown.add(includeDomain);
+                    continue;
+                }
+                boolean hasSpf = answer.values().stream().anyMatch(t -> t.toLowerCase().startsWith("v=spf1"));
                 if (!hasSpf) {
                     dangling.add(includeDomain);
                 }
             }
         }
-        return dangling;
+        return new IncludeCheck(dangling, unknown);
     }
 }

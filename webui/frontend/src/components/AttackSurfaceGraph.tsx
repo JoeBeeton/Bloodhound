@@ -53,8 +53,13 @@ const LEGEND_RESERVED_BOTTOM = 140;
  * focusable - the platform nodes (hub/database/webui/worker) aren't links, so giving them
  * role="button" would be a focusable dead end, itself an accessibility anti-pattern.
  */
+/** The backend joins several detected vendors with ", " (see FindingRepository.WafStatus). */
+function wafLabel(vendor: string): string {
+  return vendor.includes(", ") ? "WAFs" : "WAF";
+}
+
 function wafAriaSuffix(node: GraphNode): string {
-  if (node.wafVendor) return `, WAF detected (${node.wafVendor})`;
+  if (node.wafVendor) return `, ${wafLabel(node.wafVendor)} detected (${node.wafVendor})`;
   if (node.wafScanned) return ", no WAF detected";
   return "";
 }
@@ -533,7 +538,11 @@ function WafBadge({
 
 function WafTooltipLine({ node }: { node: GraphNode }) {
   if (node.wafVendor) {
-    return <p style={{ color: WAF_DETECTED_COLOR }}>WAF: {node.wafVendor}</p>;
+    return (
+      <p style={{ color: WAF_DETECTED_COLOR }}>
+        {wafLabel(node.wafVendor)}: {node.wafVendor}
+      </p>
+    );
   }
   if (node.wafScanned) {
     return <p style={{ color: WAF_NOT_DETECTED_COLOR }}>WAF: none detected</p>;

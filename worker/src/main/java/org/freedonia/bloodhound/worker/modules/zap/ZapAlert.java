@@ -9,6 +9,9 @@ package org.freedonia.bloodhound.worker.modules.zap;
  *     detected, and which CVE(s)/advisory it matches - unlike description/solution, which are a
  *     single static blurb shared by every instance of that plugin regardless of what it actually
  *     found. See ZapAlertMapper#map for where this gets folded into the finding.
+ * @param alertRef which of a plugin's alert kinds this is - the plugin id itself for single-alert
+ *     plugins, "pluginId-n" for plugins raising several (10038-1 "CSP header not set" vs 10038-3
+ *     "CSP report-only"). Null from a ZAP older than 2.11. See NativeRuleDuplicates.
  */
 public record ZapAlert(
         String pluginId,
@@ -21,4 +24,22 @@ public record ZapAlert(
         String url,
         String param,
         String evidence,
-        String other) {}
+        String other,
+        String alertRef) {
+
+    /** Without an alertRef - the shape every caller used before alertRef was read. */
+    public ZapAlert(
+            String pluginId,
+            String name,
+            String risk,
+            String confidence,
+            String description,
+            String solution,
+            String reference,
+            String url,
+            String param,
+            String evidence,
+            String other) {
+        this(pluginId, name, risk, confidence, description, solution, reference, url, param, evidence, other, null);
+    }
+}

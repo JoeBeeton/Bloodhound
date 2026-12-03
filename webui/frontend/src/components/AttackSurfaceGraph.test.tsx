@@ -35,10 +35,10 @@ function graphData(): GraphData {
   };
 }
 
-function renderGraph() {
+function renderGraph(data: GraphData = graphData()) {
   return render(
     <MemoryRouter>
-      <AttackSurfaceGraph data={graphData()} />
+      <AttackSurfaceGraph data={data} />
     </MemoryRouter>,
   );
 }
@@ -87,5 +87,25 @@ describe("AttackSurfaceGraph keyboard accessibility", () => {
     await user.click(screen.getByRole("button", { name: /example\.com/i }));
 
     expect(navigateSpy).toHaveBeenCalledWith("/targets/t1");
+  });
+});
+
+describe("AttackSurfaceGraph WAF status", () => {
+  function withWaf(wafVendor: string): GraphData {
+    const data = graphData();
+    data.nodes = data.nodes.map((n) => (n.kind === "target" ? { ...n, wafVendor, wafScanned: true } : n));
+    return data;
+  }
+
+  it("names a single detected WAF", () => {
+    renderGraph(withWaf("cloudflare"));
+
+    expect(screen.getByRole("button", { name: /, WAF detected \(cloudflare\)$/ })).toBeInTheDocument();
+  });
+
+  it("names every vendor when waf-detect matched more than one", () => {
+    renderGraph(withWaf("akamai, cloudflare"));
+
+    expect(screen.getByRole("button", { name: /, WAFs detected \(akamai, cloudflare\)$/ })).toBeInTheDocument();
   });
 });

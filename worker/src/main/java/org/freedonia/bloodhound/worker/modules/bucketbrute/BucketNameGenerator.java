@@ -10,19 +10,17 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 
 /**
  * Generates candidate cloud-storage bucket names for a target's own root
  * hostname - the brute-force counterpart to {@link
  * org.freedonia.bloodhound.worker.modules.typosquat.PermutationGenerator},
- * same "bounded, deterministic, capped" shape. Domain splitting is the same
- * simple last-dot split {@code PermutationGenerator}/{@code
- * WhoisFetcher.tldOf()} already use elsewhere in this codebase - a full
- * public-suffix-list-aware split (to correctly isolate the brand label from
- * multi-part TLDs like co.uk) is a known, shared limitation, not solved
- * here. For "example.co.uk" this yields the sanitized stem "example-co", not
- * "example" - candidates built from it are still plausible bucket-naming
- * conventions, just not maximally precise for multi-part TLDs.
+ * same "bounded, deterministic, capped" shape. The stem is the organizational
+ * domain's own label, split with the Public Suffix List (see
+ * {@link RegistrableDomains#organizationalSplit}): "example" for example.co.uk
+ * and for app.example.com alike. The old last-dot split gave "example-co" and
+ * "app-example" - plausible-looking but not the brand stem a bucket owner uses.
  */
 final class BucketNameGenerator {
 
@@ -202,8 +200,7 @@ final class BucketNameGenerator {
     }
 
     /**
-     * The root hostname's label (everything before the last dot, same convention {@code
-     * PermutationGenerator} uses), lowercased and sanitized to characters real bucket-naming
+     * The organizational domain's own label (see the class javadoc), lowercased and sanitized to characters real bucket-naming
      * rules actually allow ({@code [a-z0-9-]}, no leading/trailing/duplicate hyphens), and
      * length-bounded the way S3 bucket names must be (3-63 characters) - a stem outside those
      * bounds can never be a real bucket name regardless of what's appended to it, so generating
@@ -213,8 +210,12 @@ final class BucketNameGenerator {
         if (rootHostname == null) {
             return null;
         }
+        // No PSL split for something that is not a valid domain name: the old last-dot split.
         int lastDot = rootHostname.lastIndexOf('.');
-        String label = (lastDot <= 0 ? rootHostname : rootHostname.substring(0, lastDot)).toLowerCase(Locale.ROOT);
+        String label = RegistrableDomains.organizationalSplit(rootHostname)
+                .map(RegistrableDomains.Split::label)
+                .orElse(lastDot <= 0 ? rootHostname : rootHostname.substring(0, lastDot))
+                .toLowerCase(Locale.ROOT);
         String sanitized = label.replaceAll("[^a-z0-9-]", "-").replaceAll("-{2,}", "-").replaceAll("^-|-$", "");
         if (sanitized.length() < 3 || sanitized.length() > 40) {
             // Capped below the real 63-char bucket-name limit, not right at it - the longest

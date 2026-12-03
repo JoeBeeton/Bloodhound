@@ -2,6 +2,7 @@ package org.freedonia.bloodhound.server.jobqueue;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.bucketbrute.BucketBruteForceIngestionService;
 import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
@@ -127,8 +128,19 @@ public class JobLifecycleService {
         // (see ScanRunService#createDeepScan). Every other module type's
         // rawMetadata is ignored here.
         List<FindingPayload> effectiveFindings;
+        Set<String> unevaluatedRules =
+                org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.from(rawMetadata);
+        Map<String, Set<String>> unevaluatedRulesByHost =
+                org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.byHostFrom(rawMetadata);
         if ("SUBDOMAIN_ENUM".equals(job.moduleType())) {
-            effectiveFindings = subdomainIngestionService.ingestAndSynthesizeFindings(job.targetId(), rawMetadata, findings);
+            // STALE is synthesised centrally, so only the ingestion knows which hosts this run
+            // could not speak to (DNS gave no answer, or the source that knew them failed) - its
+            // unevaluated sets join the module's own.
+            SubdomainIngestionService.Ingestion ingestion =
+                    subdomainIngestionService.ingest(job.targetId(), rawMetadata, findings);
+            effectiveFindings = ingestion.findings();
+            unevaluatedRules = union(unevaluatedRules, ingestion.unevaluatedRules());
+            unevaluatedRulesByHost = union(unevaluatedRulesByHost, ingestion.unevaluatedRulesByHost());
         } else if ("WHOIS".equals(job.moduleType())) {
             String hostname = targetRepository
                     .findById(job.targetId())
@@ -167,19 +179,44 @@ public class JobLifecycleService {
         //
         // Tier 1 fan-out jobs only scan a batch of the target's subdomains, so they only resolve
         // findings on the hosts they actually covered - see CoveredHosts.
+        //
+        // A module can also name rules it could not evaluate this run (DNS_POSTURE when a lookup
+        // got no answer); their open findings are kept, not resolved - see UnevaluatedRules. A
+        // fan-out module scopes that to the host it could not evaluate (HTTP_HEADERS when one
+        // host answered 503 or a WAF challenge), so other hosts' findings still resolve.
         resultIngestionService.ingest(
                 job.scanRunId(),
                 job.targetId(),
                 job.moduleType(),
                 JobPayloadHost.extract(job.payloadJson()),
                 effectiveFindings,
-                org.freedonia.bloodhound.server.findings.CoveredHosts.from(job.moduleType(), rawMetadata));
+                org.freedonia.bloodhound.server.findings.CoveredHosts.from(job.moduleType(), rawMetadata),
+                unevaluatedRules,
+                unevaluatedRulesByHost);
         if (!scanJobRepository.complete(jobId, workerId, resultMetadataJson)) {
             throw notFoundOrNotOwned();
         }
         scanJobAttemptRepository.completeAttempt(jobId, "SUCCESS", null, joinLogLines(logLines));
         workerRepository.clearCurrentJob(workerId, jobId);
         scanRunService.checkAndCompleteRun(job.scanRunId());
+    }
+
+    private static Set<String> union(Set<String> a, Set<String> b) {
+        if (b.isEmpty()) {
+            return a;
+        }
+        Set<String> out = new java.util.HashSet<>(a);
+        out.addAll(b);
+        return Set.copyOf(out);
+    }
+
+    private static Map<String, Set<String>> union(Map<String, Set<String>> a, Map<String, Set<String>> b) {
+        if (b.isEmpty()) {
+            return a;
+        }
+        Map<String, Set<String>> out = new java.util.HashMap<>(a);
+        b.forEach((host, rules) -> out.merge(host, rules, JobLifecycleService::union));
+        return Map.copyOf(out);
     }
 
     public void fail(UUID jobId, String workerId, String errorDetail, List<String> logLines, boolean confirmedUnreachable) {

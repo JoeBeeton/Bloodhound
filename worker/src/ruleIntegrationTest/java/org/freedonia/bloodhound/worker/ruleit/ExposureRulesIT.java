@@ -2,7 +2,9 @@ package org.freedonia.bloodhound.worker.ruleit;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
+import org.assertj.core.api.InstanceOfAssertFactories;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.scanmodule.ModuleResult;
 import org.freedonia.bloodhound.worker.modules.exposure.ExposedPathModule;
@@ -102,5 +104,63 @@ class ExposureRulesIT {
                 "EXPOSURE_ACTUATOR_ENV",
                 "EXPOSURE_LARAVEL_DEBUG_MODE",
                 "EXPOSURE_JS_SOURCE_MAP");
+    }
+
+    /**
+     * Every multi-path rule's first candidate answers 200 with the SPA shell (identical to the
+     * baseline); the real exposure sits at a later candidate. Each must fire, with the evidence
+     * pointing at the path that actually matched - and rules with nothing behind the shell stay
+     * silent.
+     */
+    @Test
+    void catchAllHost_laterCandidatePathsStillFound() throws Exception {
+        ModuleResult result = ScanSupport.run(new ExposedPathModule(), FixtureHosts.EXPOSURE_CATCHALL);
+        Map<String, String> expectedPath = Map.ofEntries(
+                Map.entry("EXPOSURE_ENV_FILE", "/.env.production"),
+                Map.entry("EXPOSURE_SWAGGER_UI", "/v3/api-docs"),
+                Map.entry("EXPOSURE_PHPMYADMIN", "/phpMyAdmin/"),
+                Map.entry("EXPOSURE_DIRECTORY_LISTING", "/images/"),
+                Map.entry("EXPOSURE_BACKUP_ARCHIVE", "/www.tar.gz"),
+                Map.entry("EXPOSURE_SQL_DUMP_FILE", "/dump.sql"),
+                Map.entry("EXPOSURE_PHP_INFO", "/test.php"),
+                Map.entry("EXPOSURE_SSH_PRIVATE_KEY", "/private.key"),
+                Map.entry("EXPOSURE_SPRING_BOOT_H2_CONSOLE", "/h2-console/login.jsp"),
+                Map.entry("EXPOSURE_LARAVEL_TELESCOPE", "/telescope/requests"),
+                Map.entry("EXPOSURE_DOTNET_CONFIG_FILE", "/appsettings.json"),
+                Map.entry("EXPOSURE_ADMINER", "/adminer/"),
+                Map.entry("EXPOSURE_APACHE_SERVER_STATUS", "/server-status/"),
+                Map.entry("EXPOSURE_NGINX_STUB_STATUS", "/basic_status"));
+        expectedPath.forEach((ruleId, path) -> assertThat(result.findings())
+                .as(ruleId)
+                .filteredOn(f -> ruleId.equals(f.ruleId()))
+                .singleElement()
+                .satisfies(f -> {
+                    assertThat(f.affectedAsset()).isEqualTo(FixtureHosts.EXPOSURE_CATCHALL);
+                    assertThat(String.valueOf(f.evidence().get("url"))).endsWith(FixtureHosts.EXPOSURE_CATCHALL + path);
+                }));
+        ScanSupport.assertAbsent(
+                result,
+                "EXPOSURE_GIT_CONFIG",
+                "EXPOSURE_AWS_CREDENTIALS",
+                "EXPOSURE_DS_STORE",
+                "EXPOSURE_ACTUATOR_ENV",
+                "EXPOSURE_ACTUATOR_INDEX",
+                "EXPOSURE_JS_SOURCE_MAP");
+        assertThat(result.rawMetadata()).doesNotContainKey("unevaluatedRules");
+    }
+
+    /**
+     * A host that redirects every path to another host was not looked at - probes do not follow
+     * redirects - so its default-port rules are reported unevaluated (open findings kept) rather
+     * than clean.
+     */
+    @Test
+    void hostRedirectingEverywhereElse_defaultPortRulesUnevaluated() throws Exception {
+        ModuleResult result = ScanSupport.run(new ExposedPathModule(), FixtureHosts.EXPOSURE_REDIRECT);
+        ScanSupport.assertAbsent(result, "EXPOSURE_ENV_FILE", "EXPOSURE_GIT_CONFIG");
+        assertThat(result.rawMetadata().get("unevaluatedRules"))
+                .asInstanceOf(InstanceOfAssertFactories.list(String.class))
+                .contains("EXPOSURE_ENV_FILE", "EXPOSURE_GIT_CONFIG", "EXPOSURE_LIVE_SECRET_DETECTED")
+                .doesNotContain("EXPOSURE_DOCKER_API");
     }
 }

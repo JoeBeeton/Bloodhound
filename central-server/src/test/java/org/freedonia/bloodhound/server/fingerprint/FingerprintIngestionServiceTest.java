@@ -96,4 +96,59 @@ class FingerprintIngestionServiceTest {
 
         verify(repository, never()).upsert(any(), any(), any(), any(), any(), any(), any());
     }
+
+    /**
+     * Stored fingerprint replacement: an evaluated host's row is replaced whole (upsert), so a
+     * technology it no longer shows - e.g. one that was only ever its redirect destination's - is
+     * gone from the row. The SQL itself (ON CONFLICT ... DO UPDATE SET technologies = EXCLUDED...)
+     * replaces rather than merges; this pins that evaluated entries take that path.
+     */
+    @Test
+    void evaluatedHost_replacesItsStoredRow() {
+        service.ingest(targetId, Map.of(
+                "fingerprints",
+                List.of(Map.of(
+                        "hostname", "example.com",
+                        "technologies", List.of(Map.of("name", "nginx", "category", "WEB_SERVER", "version", "1.18.0")),
+                        "evaluated", true,
+                        "response", Map.of("kind", "NO_DOCUMENT", "reason", "off-host-redirect",
+                                "redirectsTo", "https://www.example.com/")))));
+
+        verify(repository).upsert(
+                eq(targetId), eq("example.com"), eq(List.of(new Technology("nginx", "WEB_SERVER", "1.18.0"))),
+                eq(null), eq(null), eq(null), eq(List.of()));
+        verify(repository, never()).insertIfAbsent(any(), any(), any(), any(), any(), any(), any());
+    }
+
+    /** A 5xx/WAF-challenge run says nothing about what the host runs: its stored row (and so its TECH_* findings) is kept. */
+    @Test
+    void notGradeableHost_keepsItsStoredRow_onlyInsertsWhenItHasNone() {
+        service.ingest(targetId, Map.of(
+                "fingerprints",
+                List.of(Map.of(
+                        "hostname", "shop.example.com",
+                        "technologies", List.of(Map.of("name", "Cloudflare", "category", "CDN")),
+                        "evaluated", false))));
+
+        verify(repository, never()).upsert(any(), any(), any(), any(), any(), any(), any());
+        verify(repository).insertIfAbsent(
+                eq(targetId), eq("shop.example.com"), eq(List.of(new Technology("Cloudflare", "CDN", null))),
+                eq(null), eq(null), eq(null), eq(List.of()));
+    }
+
+    @Test
+    void hostsThatNoLongerResolve_haveTheirRowsDeleted() {
+        service.ingest(targetId, Map.of(
+                "fingerprints", List.of(Map.of("hostname", "example.com", "technologies", List.of())),
+                "hostsWithoutAddress", List.of("old.example.com")));
+
+        verify(repository).deleteHosts(targetId, List.of("old.example.com"));
+    }
+
+    @Test
+    void noHostsWithoutAddress_deletesNothing() {
+        service.ingest(targetId, Map.of("fingerprints", List.of(Map.of("hostname", "example.com", "technologies", List.of()))));
+
+        verify(repository, never()).deleteHosts(any(), any());
+    }
 }

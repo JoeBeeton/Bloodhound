@@ -72,7 +72,10 @@ public class BreachCorrelationModule implements ScanModule {
                             Category.BREACH,
                             "Domain associated with a known data breach",
                             "Email addresses at this domain were found in the breach: " + r.breachName(),
-                            context.hostname(),
+                            // One finding per breach, so the breach name goes in the asset: with the
+                            // bare domain, every breach shared one (rule, asset) key and central-server
+                            // kept only the first.
+                            context.hostname() + " (" + r.breachName() + ")",
                             Map.of("breachName", r.breachName(), "breachDate", String.valueOf(r.breachDate()))))
                     .toList();
             return new ModuleResult(findings, Map.of("enabled", true, "recordCount", records.size()));

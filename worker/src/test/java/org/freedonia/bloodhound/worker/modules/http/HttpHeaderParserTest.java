@@ -315,13 +315,14 @@ class HttpHeaderParserTest {
         assertThat(ruleIds(HttpHeaderParser.parse("example.com", result))).containsExactly("HTTP_TRACE_METHOD_ENABLED");
     }
 
+    /**
+     * Plenty of servers answer any method they don't route with their homepage and a 200. That is
+     * not TRACE loop-back, and every such site used to be flagged; only the echoed marker proves it.
+     */
     @Test
-    void traceMethodReturns200_withoutEchoedMarker_stillFlagged() {
-        // Not every TRACE implementation echoes the probe's own marker back verbatim, but a bare
-        // 200 (rather than 405/501) already confirms the server processes TRACE instead of
-        // rejecting it - the real finding, with or without the stronger echo confirmation.
+    void traceMethodReturns200_withoutEchoedMarker_notFlagged() {
         FetchResult result = withTrace(new FetchResult.TraceProbe(200, false));
-        assertThat(ruleIds(HttpHeaderParser.parse("example.com", result))).containsExactly("HTTP_TRACE_METHOD_ENABLED");
+        assertThat(HttpHeaderParser.parse("example.com", result)).isEmpty();
     }
 
     @Test
@@ -645,6 +646,206 @@ class HttpHeaderParserTest {
 
         assertThat(ids).doesNotContain("HEADER_SERVER_BANNER_VERBOSE");
         assertThat(elapsedMs).isLessThan(1_000);
+    }
+
+    // ---- response selection: which of the host's responses is graded ----
+
+    private static final List<String> DOCUMENT_ONLY_RULES = List.of(
+            "HEADER_CSP_MISSING",
+            "HEADER_XFO_MISSING",
+            "HEADER_REFERRER_POLICY_MISSING",
+            "HEADER_PERMISSIONS_POLICY_MISSING",
+            "HEADER_COOP_MISSING");
+
+    private static FetchResult.Response response(String url, int status, String... headerPairs) {
+        Map<String, List<String>> headers = new LinkedHashMap<>();
+        for (int i = 0; i + 1 < headerPairs.length; i += 2) {
+            headers.computeIfAbsent(headerPairs[i], k -> new java.util.ArrayList<>()).add(headerPairs[i + 1]);
+        }
+        return new FetchResult.Response(url, status, headers);
+    }
+
+    private static FetchResult chain(String offHostRedirect, FetchResult.Response... responses) {
+        return new FetchResult(true, List.of(responses), offHostRedirect, null, null, null, null);
+    }
+
+    /**
+     * The headline bug: shop.example.com 301s to a third-party sign-in page. That page's missing
+     * headers and its cookies used to be reported as shop.example.com's - and again for every
+     * other subdomain redirecting there. Now the destination is never requested, the host served
+     * no document, and only what it set itself on its own 301 is judged.
+     */
+    @Test
+    void offHostRedirectAtFirstHop_noDocumentRules_onlyTheHostsOwnCookieAndBanner() {
+        FetchResult result = chain(
+                "https://login.idp.example.net/authorize",
+                response("https://shop.example.com/", 301,
+                        "Location", "https://login.idp.example.net/authorize",
+                        "Server", "nginx/1.18.0",
+                        "Set-Cookie", "lb=1"));
+
+        HttpHeaderParser.Evaluation evaluation = HttpHeaderParser.evaluate("shop.example.com", result);
+
+        assertThat(ruleIds(evaluation.findings())).doesNotContainAnyElementsOf(DOCUMENT_ONLY_RULES)
+                .doesNotContain("HEADER_XCTO_MISSING", "HEADER_CORP_MISSING", "HEADER_CSP_WEAK_POLICY")
+                .contains("HEADER_SERVER_BANNER_VERBOSE", "COOKIE_MISSING_SECURE_FLAG");
+        assertThat(evaluation.findings())
+                .filteredOn(f -> f.ruleId().equals("COOKIE_MISSING_SECURE_FLAG"))
+                .singleElement()
+                .satisfies(f -> {
+                    assertThat(f.affectedAsset()).isEqualTo("shop.example.com: lb");
+                    assertThat(f.evidence()).containsEntry("redirectsTo", "https://login.idp.example.net/authorize");
+                });
+        // Evaluated: a host that now cleanly redirects away should see its old document findings resolve.
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+        assertThat(evaluation.response())
+                .containsEntry("graded", "NO_DOCUMENT")
+                .containsEntry("redirectsTo", "https://login.idp.example.net/authorize");
+    }
+
+    /** apex -> www is off-host: www is scanned in its own right, and grading it here duplicated its findings. */
+    @Test
+    void apexToWww_isTreatedAsOffHost() {
+        FetchResult result = chain(
+                "https://www.example.com/", response("https://example.com/", 301, "Location", "https://www.example.com/"));
+
+        assertThat(HttpHeaderParser.parse("example.com", result)).isEmpty();
+    }
+
+    @Test
+    void sameHostRedirectChain_gradesTheDocumentItEndsOn_andReadsCookiesFromEveryHop() {
+        FetchResult result = chain(
+                null,
+                response("https://example.com/", 302, "Location", "/en/", "Set-Cookie", "locale=en; Secure; HttpOnly; SameSite=Lax"),
+                response("https://example.com/en/", 200, "Content-Type", "text/html; charset=utf-8",
+                        "X-Frame-Options", "DENY", "Set-Cookie", "sid=1"));
+
+        List<RawFinding> findings = HttpHeaderParser.parse("example.com", result);
+
+        assertThat(ruleIds(findings)).contains("HEADER_CSP_MISSING").doesNotContain("HEADER_XFO_MISSING");
+        assertThat(findings).extracting(RawFinding::affectedAsset)
+                .contains("example.com: locale", "example.com: sid");
+        // locale is Secure, so it gets only the prefix nudge; sid gets the flag findings.
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("COOKIE_MISSING_SECURE_FLAG"))
+                .extracting(RawFinding::affectedAsset)
+                .containsExactly("example.com: sid");
+    }
+
+    /** A cookie the host set on its own hop is its cookie, even though the chain then left the host. */
+    @Test
+    void chainEndingOffHost_afterSameHostHopThatSetACookie_keepsTheCookie_dropsDocumentRules() {
+        FetchResult result = chain(
+                "https://sso.example.net/login",
+                response("http://app.example.com/", 301, "Location", "https://app.example.com/", "Set-Cookie", "first=1"),
+                response("https://app.example.com/", 302, "Location", "https://sso.example.net/login"));
+
+        List<RawFinding> findings = HttpHeaderParser.parse("app.example.com", result);
+
+        assertThat(ruleIds(findings)).doesNotContainAnyElementsOf(DOCUMENT_ONLY_RULES)
+                .contains("COOKIE_MISSING_SECURE_FLAG");
+        assertThat(findings).extracting(RawFinding::affectedAsset).containsOnly("app.example.com: first");
+    }
+
+    /** A browser keeps the later of two same-named cookies; two lines under one asset key used to collide at ingestion. */
+    @Test
+    void sameCookieSetOnTwoHops_laterOneWins_oneFindingPerName() {
+        FetchResult result = chain(
+                null,
+                response("https://example.com/", 302, "Location", "/home", "Set-Cookie", "sid=old"),
+                response("https://example.com/home", 200, "Set-Cookie", "sid=new; Secure; HttpOnly; SameSite=Lax"));
+
+        List<String> ids = ruleIds(HttpHeaderParser.parse("example.com", result));
+
+        assertThat(ids).doesNotContain("COOKIE_MISSING_SECURE_FLAG", "COOKIE_MISSING_HTTPONLY_FLAG", "COOKIE_MISSING_SAMESITE");
+        assertThat(ids).filteredOn("COOKIE_MISSING_HOST_PREFIX"::equals).hasSize(1);
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {500, 502, 503, 504, 429})
+    void serverErrorOrRateLimit_judgesNothingFromTheMainFetch_andListsThoseRulesUnevaluated(int status) {
+        FetchResult result = chain(null, response("https://example.com/", status, "Server", "Apache/2.4.1", "Set-Cookie", "x=1"));
+
+        HttpHeaderParser.Evaluation evaluation = HttpHeaderParser.evaluate("example.com", result);
+
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).containsExactlyInAnyOrderElementsOf(ResponseGrading.RULES.keySet());
+    }
+
+    /** The separate probes still evaluate an ungradeable host - only main-fetch rules are protected. */
+    @Test
+    void notGradeableHost_otherProbesStillReport() {
+        FetchResult result = new FetchResult(
+                true, List.of(response("https://example.com/", 503)), null, null,
+                new FetchResult.CorsProbe(HttpHeaderFetcher.CORS_PROBE_ORIGIN, "true"), null, null);
+
+        HttpHeaderParser.Evaluation evaluation = HttpHeaderParser.evaluate("example.com", result);
+
+        assertThat(ruleIds(evaluation.findings())).containsExactly("CORS_CREDENTIALED_ORIGIN_REFLECTION");
+        assertThat(evaluation.unevaluatedRules()).doesNotContain("CORS_CREDENTIALED_ORIGIN_REFLECTION");
+    }
+
+    @Test
+    void wafChallenge_isNotGradeable_evenOn2xx() {
+        FetchResult result = chain(null, response("https://example.com/", 202, "x-amzn-waf-action", "challenge"));
+
+        HttpHeaderParser.Evaluation evaluation = HttpHeaderParser.evaluate("example.com", result);
+
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).contains("HEADER_CSP_MISSING");
+    }
+
+    /** A stable 404 or plain 403 at / is evaluated-no-document: pinning stale document findings forever is also wrong. */
+    @ParameterizedTest
+    @ValueSource(ints = {401, 403, 404, 410})
+    void clientError_isEvaluatedNoDocument(int status) {
+        FetchResult result = chain(null, response("https://example.com/", status, "Content-Type", "text/html"));
+
+        HttpHeaderParser.Evaluation evaluation = HttpHeaderParser.evaluate("example.com", result);
+
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+    }
+
+    @Test
+    void forbiddenFromABlockingCdnEdge_isNotGradeable() {
+        FetchResult result = chain(null, response("https://example.com/", 403, "Server", "AkamaiGHost"));
+
+        assertThat(HttpHeaderParser.evaluate("example.com", result).unevaluatedRules()).isNotEmpty();
+    }
+
+    @Test
+    void json200_onlyTheAnyBodyRulesApply() {
+        FetchResult result = chain(null, response("https://api.example.com/", 200, "Content-Type", "application/json"));
+
+        List<String> ids = ruleIds(HttpHeaderParser.parse("api.example.com", result));
+
+        assertThat(ids).containsExactlyInAnyOrder("HEADER_XCTO_MISSING", "HEADER_CORP_MISSING");
+    }
+
+    @Test
+    void multipleCspHeaders_presenceSatisfiedAndEveryPolicyConsidered() {
+        // Second policy is weak, first is strict: a script must pass both, so inline script is blocked.
+        FetchResult strictFirst = chain(null, response("https://example.com/", 200,
+                "Content-Security-Policy", "script-src 'self'",
+                "Content-Security-Policy", "default-src * 'unsafe-inline'"));
+        assertThat(ruleIds(HttpHeaderParser.parse("example.com", strictFirst)))
+                .doesNotContain("HEADER_CSP_MISSING", "HEADER_CSP_WEAK_POLICY");
+
+        // Both policies allow unsafe-eval: the weakness is real whichever header carries it first.
+        FetchResult bothWeak = chain(null, response("https://example.com/", 200,
+                "Content-Security-Policy", "frame-ancestors 'none'",
+                "Content-Security-Policy", "script-src 'self' 'unsafe-eval'"));
+        List<RawFinding> findings = HttpHeaderParser.parse("example.com", bothWeak);
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("HEADER_CSP_WEAK_POLICY")).singleElement()
+                .satisfies(f -> assertThat(f.evidence()).containsEntry("weaknesses", List.of("script-src: unsafe-eval")));
+    }
+
+    @Test
+    void repeatedXctoNosniff_isValid() {
+        FetchResult result = chain(null, response("https://example.com/", 200,
+                "X-Content-Type-Options", "nosniff", "X-Content-Type-Options", "nosniff"));
+
+        assertThat(ruleIds(HttpHeaderParser.parse("example.com", result))).doesNotContain("HEADER_XCTO_INVALID_VALUE");
     }
 
     @Test

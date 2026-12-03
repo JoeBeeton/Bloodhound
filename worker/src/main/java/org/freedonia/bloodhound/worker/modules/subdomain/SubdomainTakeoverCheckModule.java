@@ -1,8 +1,11 @@
 package org.freedonia.bloodhound.worker.modules.subdomain;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
@@ -11,7 +14,11 @@ import org.freedonia.bloodhound.common.scanmodule.ScanContext;
 import org.freedonia.bloodhound.common.scanmodule.ScanModule;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
 import org.freedonia.bloodhound.common.scanmodule.ScanTier;
+import org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules;
 import org.freedonia.bloodhound.worker.modules.common.PayloadSubdomains;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 /**
@@ -38,14 +45,44 @@ import org.springframework.stereotype.Component;
  * stay there since they genuinely depend on database history), so they need no central-server
  * synthesis step and go through the ordinary finding-reconciliation path like any other module's
  * findings.
+ *
+ * <p>"Reconfirmed every run or it resolves" only works if every run that reports nothing actually
+ * looked. A CNAME/NS lookup that got no answer, or a confirmation fetch/probe that got no
+ * response, is not "no takeover here": the rule(s) it fed are listed under
+ * {@link UnevaluatedRules#METADATA_KEY} so central-server leaves an open CRITICAL finding on this
+ * host as it is (the job is host-scoped, so the rule-wide list only covers this host). Before,
+ * one SERVFAIL resolved the finding and the next healthy run re-created it as new.
  */
 @Component
 public class SubdomainTakeoverCheckModule implements ScanModule {
 
-    private final SubdomainDnsResolver dnsResolver = new SubdomainDnsResolver();
-    private final DanglingCnameChecker cnameChecker = new DanglingCnameChecker();
-    private final CloudBucketChecker bucketChecker = new CloudBucketChecker();
-    private final NsTakeoverChecker nsTakeoverChecker = new NsTakeoverChecker();
+    private static final Logger log = LoggerFactory.getLogger(SubdomainTakeoverCheckModule.class);
+
+    static final String DANGLING_CNAME = "SUBDOMAIN_DANGLING_CNAME";
+    static final String BUCKET_LISTING = "EXPOSURE_CLOUD_BUCKET_PUBLIC_LISTING";
+    static final String NS_TAKEOVER = "SUBDOMAIN_NS_DELEGATION_TAKEOVER";
+
+    private final SubdomainDnsResolver dnsResolver;
+    private final DanglingCnameChecker cnameChecker;
+    private final CloudBucketChecker bucketChecker;
+    private final NsTakeoverChecker nsTakeoverChecker;
+
+    @Autowired
+    public SubdomainTakeoverCheckModule() {
+        this(new SubdomainDnsResolver(), new DanglingCnameChecker(), new CloudBucketChecker(), new NsTakeoverChecker());
+    }
+
+    /** For tests: a fake resolver and checkers built on fake fetches. */
+    SubdomainTakeoverCheckModule(
+            SubdomainDnsResolver dnsResolver,
+            DanglingCnameChecker cnameChecker,
+            CloudBucketChecker bucketChecker,
+            NsTakeoverChecker nsTakeoverChecker) {
+        this.dnsResolver = dnsResolver;
+        this.cnameChecker = cnameChecker;
+        this.bucketChecker = bucketChecker;
+        this.nsTakeoverChecker = nsTakeoverChecker;
+    }
 
     @Override
     public String moduleType() {
@@ -61,10 +98,22 @@ public class SubdomainTakeoverCheckModule implements ScanModule {
     public ModuleResult execute(ScanContext context) throws ScanModuleException {
         String host = PayloadSubdomains.singleHost(context);
         List<RawFinding> findings = new ArrayList<>();
+        Set<String> unevaluated = new TreeSet<>();
 
-        Map<String, String> cnames = dnsResolver.resolveCnames(List.of(host));
+        SubdomainDnsResolver.HostAnswer<String> cname =
+                dnsResolver.lookupCnames(List.of(host)).getOrDefault(host, SubdomainDnsResolver.HostAnswer.unknown());
+        if (cname.isUnknown()) {
+            // Without the CNAME answer none of the three checks can run: the CNAME ones have no
+            // target, and NS eligibility depends on there being no CNAME.
+            unevaluated.addAll(List.of(DANGLING_CNAME, BUCKET_LISTING, NS_TAKEOVER));
+            return result(host, findings, unevaluated, "CNAME lookup got no answer");
+        }
+        Map<String, String> cnames = cname.isFound() ? Map.of(host, cname.value()) : Map.of();
 
         DanglingCnameChecker.Result cnameCheck = cnameChecker.checkAll(cnames).get(host);
+        if (cnameCheck != null && cnameCheck.inconclusive()) {
+            unevaluated.add(DANGLING_CNAME);
+        }
         if (cnameCheck != null && cnameCheck.confirmedDangling()) {
             findings.add(new RawFinding(
                     "SUBDOMAIN_DANGLING_CNAME",
@@ -79,6 +128,9 @@ public class SubdomainTakeoverCheckModule implements ScanModule {
         }
 
         CloudBucketChecker.Result bucketCheck = bucketChecker.checkAll(cnames).get(host);
+        if (bucketCheck != null && bucketCheck.inconclusive()) {
+            unevaluated.add(BUCKET_LISTING);
+        }
         if (bucketCheck != null && bucketCheck.publiclyListable()) {
             String provider = bucketCheck.provider().name();
             findings.add(new RawFinding(
@@ -96,8 +148,18 @@ public class SubdomainTakeoverCheckModule implements ScanModule {
         // never NS-eligible at all.
         List<String> nsEligibleHosts = SubdomainEnumModule.excludeCnamedHosts(List.of(host), cnames);
         if (!nsEligibleHosts.isEmpty()) {
-            Map<String, List<String>> nameservers = dnsResolver.resolveNameServers(nsEligibleHosts);
+            SubdomainDnsResolver.HostAnswer<List<String>> ns = dnsResolver
+                    .lookupNameServers(nsEligibleHosts)
+                    .getOrDefault(host, SubdomainDnsResolver.HostAnswer.unknown());
+            if (ns.isUnknown()) {
+                unevaluated.add(NS_TAKEOVER);
+            }
+            Map<String, List<String>> nameservers =
+                    ns.isFound() && !ns.value().isEmpty() ? Map.of(host, ns.value()) : Map.of();
             NsTakeoverChecker.Result nsTakeoverCheck = nsTakeoverChecker.checkAll(nameservers).get(host);
+            if (nsTakeoverCheck != null && nsTakeoverCheck.inconclusive()) {
+                unevaluated.add(NS_TAKEOVER);
+            }
             if (nsTakeoverCheck != null && nsTakeoverCheck.confirmedTakeover()) {
                 findings.add(new RawFinding(
                         "SUBDOMAIN_NS_DELEGATION_TAKEOVER",
@@ -113,6 +175,18 @@ public class SubdomainTakeoverCheckModule implements ScanModule {
             }
         }
 
-        return new ModuleResult(findings, Map.of("host", host));
+        return result(host, findings, unevaluated, "a lookup or confirmation probe got no response");
+    }
+
+    private static ModuleResult result(String host, List<RawFinding> findings, Set<String> unevaluated, String why) {
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("host", host);
+        if (!unevaluated.isEmpty()) {
+            // Logged every run: a host that never answers keeps its open finding open
+            // indefinitely, and this is how that gets noticed.
+            log.warn("takeover checks for {} inconclusive ({}) - leaving open {} findings as they are", host, why, unevaluated);
+            metadata.put(UnevaluatedRules.METADATA_KEY, List.copyOf(unevaluated));
+        }
+        return new ModuleResult(findings, metadata);
     }
 }

@@ -85,4 +85,114 @@ class DnsZoneFetcherTest {
         // loop to attemptAxfr's own catch block.
         assertThat(RuntimeException.class).isAssignableFrom(DnsZoneFetcher.AxfrRecordCapExceeded.class);
     }
+
+    // ---- coverage: which nameservers this run could not probe at all ----------------------------
+    // Both cases stop before any direct connection, so these need no network.
+
+    @Test
+    void nsLookupUnanswered_isIncomplete_notACleanZone() {
+        DnsZoneFetcher fetcher = new DnsZoneFetcher(
+                (name, type) -> org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer.FAILED);
+
+        DnsZoneFetcher.ZoneCheck zone = fetcher.fetchWithCoverage("example.com", false);
+
+        assertThat(zone.results()).isEmpty();
+        assertThat(zone.complete()).isFalse();
+        assertThat(zone.unknownLookups()).containsExactly("example.com NS");
+    }
+
+    @Test
+    void nameserverAddressUnanswered_isIncomplete() throws Exception {
+        org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer ns =
+                org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer.records(
+                        List.of(new org.xbill.DNS.NSRecord(
+                                Name.fromString("example.com."), DClass.IN, 300, Name.fromString("ns1.example.net."))),
+                        "public");
+        DnsZoneFetcher fetcher = new DnsZoneFetcher((name, type) -> type == org.xbill.DNS.Type.NS
+                ? ns
+                : org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer.FAILED);
+
+        DnsZoneFetcher.ZoneCheck zone = fetcher.fetchWithCoverage("example.com", false);
+
+        assertThat(zone.complete()).isFalse();
+        assertThat(zone.unknownLookups()).containsExactly("ns1.example.net A");
+    }
+
+    @Test
+    void definitivelyNoNameservers_isComplete() {
+        DnsZoneFetcher fetcher = new DnsZoneFetcher(
+                (name, type) -> org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Answer.nxdomain("public"));
+
+        assertThat(fetcher.fetchWithCoverage("example.com", false).complete()).isTrue();
+    }
+
+    @Test
+    void unreachableNameserver_makesTheCheckIncomplete() {
+        DnsZoneFetcher.ZoneCheck zone = new DnsZoneFetcher.ZoneCheck(
+                List.of(new DnsZoneFetcher.NsCheckResult("ns1.example.net", false, 0, true, false)), List.of());
+
+        assertThat(zone.complete()).isFalse();
+    }
+
+    /**
+     * Pins the case a rule-IT failure raised suspicion about: a nameserver that was reached and
+     * transferred the zone must count as fully evaluated and still produce the CRITICAL finding.
+     * Only a nameserver with no conversation at all (reachable=false) makes the zone incomplete.
+     */
+    @Test
+    void reachableAxfrAllowingNameserver_isCompleteAndStillReported() {
+        DnsZoneFetcher.ZoneCheck zone = new DnsZoneFetcher.ZoneCheck(
+                List.of(new DnsZoneFetcher.NsCheckResult("ns1.example.com", true, 42, true, true, false)), List.of());
+
+        assertThat(zone.complete()).isTrue();
+        assertThat(DnsZoneDecisionLogic.decide(zone.results()))
+                .extracting(org.freedonia.bloodhound.common.findings.RawFinding::ruleId)
+                .containsExactly("DNS_ZONE_TRANSFER_ALLOWED");
+    }
+
+    // ---- AXFR: a refusal vs no answer ----------------------------------------------------------
+
+    @Test
+    void axfrRefusedByTheServer_isADefinitiveNo() {
+        assertThat(DnsZoneFetcher.isDefinitiveRefusal(new org.xbill.DNS.ZoneTransferException("REFUSED"))).isTrue();
+    }
+
+    @Test
+    void axfrConnectionClosedByTheServer_isADefinitiveNo() {
+        assertThat(DnsZoneFetcher.isDefinitiveRefusal(new java.io.EOFException())).isTrue();
+    }
+
+    /** dnsjava's TCPClient throws SocketTimeoutException on a timeout - that is no answer, not a refusal. */
+    @Test
+    void axfrTimeout_isInconclusive() {
+        assertThat(DnsZoneFetcher.isDefinitiveRefusal(new java.net.SocketTimeoutException())).isFalse();
+    }
+
+    @Test
+    void axfrConnectionResetOrNetworkError_isInconclusive() {
+        assertThat(DnsZoneFetcher.isDefinitiveRefusal(new java.net.SocketException("Connection reset"))).isFalse();
+        assertThat(DnsZoneFetcher.isDefinitiveRefusal(new java.io.IOException("Network is unreachable"))).isFalse();
+    }
+
+    /**
+     * A reachable nameserver whose AXFR (or recursion) probe timed out leaves the zone check
+     * incomplete, so DnsZoneExploitModule lists the rules unevaluated and an open
+     * DNS_ZONE_TRANSFER_ALLOWED survives the run instead of resolving and coming back next time.
+     */
+    @Test
+    void reachableNameserverWithInconclusiveProbe_makesTheCheckIncomplete() {
+        DnsZoneFetcher.ZoneCheck zone = new DnsZoneFetcher.ZoneCheck(
+                List.of(new DnsZoneFetcher.NsCheckResult("ns1.example.com", false, 0, true, true, false, true)), List.of());
+
+        assertThat(zone.complete()).isFalse();
+        assertThat(DnsZoneDecisionLogic.decide(zone.results())).isEmpty();
+    }
+
+    @Test
+    void reachableNameserverThatRefusedAxfr_isACompleteClean() {
+        DnsZoneFetcher.ZoneCheck zone = new DnsZoneFetcher.ZoneCheck(
+                List.of(new DnsZoneFetcher.NsCheckResult("ns1.example.com", false, 0, true, true, false, false)), List.of());
+
+        assertThat(zone.complete()).isTrue();
+    }
 }

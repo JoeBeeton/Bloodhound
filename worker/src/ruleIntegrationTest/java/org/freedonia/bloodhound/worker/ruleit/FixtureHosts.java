@@ -7,9 +7,21 @@ public final class FixtureHosts {
 
     public static final String HEADERS_MISSING = "headers-missing.bh.test";
     public static final String HEADERS_CSP = "headers-csp.bh.test";
+    /** Same-host hop that sets a cookie, then a redirect to HEADERS_CSP - another host. */
+    public static final String HEADERS_REDIRECT = "headers-redirect.bh.test";
+    /** Answers 503 to everything over HTTPS: not gradeable this run. */
+    public static final String HEADERS_DOWN = "headers-down.bh.test";
     public static final String EXPOSURE = "exposure.bh.test";
     public static final String EXPOSURE_INDEX = "exposure-index.bh.test";
+    /** SPA catch-all: 200 with the same shell for every path; real exposures only at later candidate paths. */
+    public static final String EXPOSURE_CATCHALL = "exposure-catchall.bh.test";
+    /** Redirects every path to EXPOSURE - another host. */
+    public static final String EXPOSURE_REDIRECT = "exposure-redirect.bh.test";
     public static final String DOCS = "docs.bh.test";
+    /** Redirects every path to DOCS - another host. Its documents must not be harvested under this one. */
+    public static final String DOCS_REDIRECT = "docs-redirect.bh.test";
+    /** {@code /} is a 301 carrying its own Server banner, to HEADERS_MISSING (Apache) - another host. */
+    public static final String TECH_REDIRECT = "tech-redirect.bh.test";
     public static final String TLS_BAD = "tls-bad.bh.test";
     public static final String TLS_SOON = "tls-soon.bh.test";
     public static final String TLS_HSTS_NONE = "tls-hsts-none.bh.test";
@@ -32,9 +44,15 @@ public final class FixtureHosts {
     public static final List<String> SCANNED = List.of(
             HEADERS_MISSING,
             HEADERS_CSP,
+            HEADERS_REDIRECT,
+            HEADERS_DOWN,
             EXPOSURE,
             EXPOSURE_INDEX,
+            EXPOSURE_CATCHALL,
+            EXPOSURE_REDIRECT,
             DOCS,
+            DOCS_REDIRECT,
+            TECH_REDIRECT,
             TLS_BAD,
             TLS_SOON,
             TLS_HSTS_NONE,
@@ -47,9 +65,15 @@ public final class FixtureHosts {
     public static final List<String> GOOD_CERT_NAMES = List.of(
             HEADERS_MISSING,
             HEADERS_CSP,
+            HEADERS_REDIRECT,
+            HEADERS_DOWN,
             EXPOSURE,
             EXPOSURE_INDEX,
+            EXPOSURE_CATCHALL,
+            EXPOSURE_REDIRECT,
             DOCS,
+            DOCS_REDIRECT,
+            TECH_REDIRECT,
             TLS_HSTS_NONE,
             TLS_HSTS_SHORT,
             TLS_HSTS_PRELOAD,

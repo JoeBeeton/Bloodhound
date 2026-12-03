@@ -1,6 +1,7 @@
 package org.freedonia.bloodhound.worker.modules.nuclei;
 
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -11,6 +12,7 @@ import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
 import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
+import org.freedonia.bloodhound.worker.modules.common.NativeRuleDuplicates;
 
 /**
  * Pure interpretation of parsed nuclei results into findings - no
@@ -22,55 +24,92 @@ import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
  * scheme: nuclei's template set is large (10,000+) and each already carries
  * its own stable identifier, name, description, and (usually) a reference
  * URL, so there's nothing to add by hand-writing rules_catalog copy per
- * template. Category WEB_APP, same precedent as ZAP/WHOIS/BREACH - outside
- * ScoringEngine's fixed weight table, so no rules_catalog seed rows are
- * needed here either.
+ * template, so no rules_catalog seed rows are needed. Category WEB_APP, as
+ * for ZAP, which ScoringEngine weights - duplicates of native rules cost
+ * score, hence {@link NativeRuleDuplicates}.
  */
 public final class NucleiFindingMapper {
 
     private NucleiFindingMapper() {}
 
+    /**
+     * One finding per (template, matched URL). nuclei prints one JSONL line per named matcher
+     * that fired, so tech-detect, waf-detect and http-missing-security-headers report several
+     * lines for one URL; they used to be deduplicated on template+URL, keeping whichever matcher
+     * came first and silently losing the rest (and making the WAF vendor shown on the attack
+     * surface map arbitrary when two matched). They are now merged: every matcher name goes into
+     * {@code matcherNames} (sorted), and {@code matcherName} - kept for existing readers - is the
+     * first of them, so it no longer depends on nuclei's output order. Merging, rather than keying
+     * the asset on the matcher, keeps the asset (and so every existing open finding's key) as it
+     * was, and leaves FindingReconciler's collision warning for genuine collisions.
+     *
+     * <p>Results a native rule already reports are dropped first ({@link NativeRuleDuplicates});
+     * for http-missing-security-headers that is per matcher, so the headers no native rule checks
+     * still come through, merged.
+     */
     public static List<RawFinding> map(List<NucleiFinding> results) {
-        List<RawFinding> findings = new ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
+        Map<String, List<NucleiFinding>> groups = new LinkedHashMap<>();
         for (NucleiFinding result : results) {
-            String dedupKey = result.templateId() + "|" + result.matchedAt();
-            if (!seen.add(dedupKey)) {
+            if (NativeRuleDuplicates.forNucleiResult(result.templateId(), result.matcherName()).isPresent()) {
                 continue;
             }
-
-            Map<String, Object> evidence = new LinkedHashMap<>();
-            putIfPresent(evidence, "reference", result.reference());
-            putIfPresent(evidence, "cveId", result.cveId());
-            // A security review found curlCommand and extractedResults copied verbatim - nuclei's
-            // exposure templates are deliberately written to pull out tokens, keys, and file
-            // snippets, and this is the one place in the pipeline that still showed them in full
-            // (nuclei itself runs with -omit-raw). See EvidenceRedaction's own doc for why a hash
-            // + length, not a partial preview, is what replaces the raw value here.
-            putIfPresent(evidence, "curlCommand", EvidenceRedaction.redact(result.curlCommand()));
-            // Generic, not waf-detect-specific - same "no per-template special-casing" precedent
-            // as everything else here. It just happens to matter most for waf-detect, where each
-            // matcher's name IS the vendor identified (e.g. "cloudflare") - see FindingRepository's
-            // WAF-status query, the one consumer that currently reads this key by name.
-            putIfPresent(evidence, "matcherName", result.matcherName());
-            if (!result.extractedResults().isEmpty()) {
-                evidence.put("extractedResults", EvidenceRedaction.redactAll(result.extractedResults()));
-            }
-
-            String affectedAsset = result.matchedAt() != null
-                    ? result.matchedAt()
-                    : (result.host() != null ? result.host() : "");
-
-            findings.add(new RawFinding(
-                    "NUCLEI_" + result.templateId(),
-                    severityFor(result.severity()),
-                    Category.WEB_APP,
-                    result.name() == null ? "Nuclei finding (template " + result.templateId() + ")" : result.name(),
-                    result.description() == null ? "" : result.description(),
-                    affectedAsset,
-                    evidence));
+            groups.computeIfAbsent(result.templateId() + "|" + assetFor(result), k -> new ArrayList<>()).add(result);
+        }
+        List<RawFinding> findings = new ArrayList<>();
+        for (List<NucleiFinding> group : groups.values()) {
+            findings.add(toFinding(group));
         }
         return findings;
+    }
+
+    private static String assetFor(NucleiFinding result) {
+        return result.matchedAt() != null ? result.matchedAt() : (result.host() != null ? result.host() : "");
+    }
+
+    private static RawFinding toFinding(List<NucleiFinding> group) {
+        // Same template and URL, so name/description/reference agree; the most severe line leads
+        // in case a template's matchers ever carry different severities.
+        NucleiFinding rep = group.stream()
+                .min(Comparator.comparing((NucleiFinding r) -> severityFor(r.severity())))
+                .orElseThrow();
+
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        putIfPresent(evidence, "reference", rep.reference());
+        putIfPresent(evidence, "cveId", rep.cveId());
+        // A security review found curlCommand and extractedResults copied verbatim - nuclei's
+        // exposure templates are deliberately written to pull out tokens, keys, and file
+        // snippets, and this is the one place in the pipeline that still showed them in full
+        // (nuclei itself runs with -omit-raw). See EvidenceRedaction's own doc for why a hash
+        // + length, not a partial preview, is what replaces the raw value here.
+        putIfPresent(evidence, "curlCommand", EvidenceRedaction.redact(rep.curlCommand()));
+        // Generic, not waf-detect-specific - same "no per-template special-casing" precedent
+        // as everything else here. It just happens to matter most for waf-detect, where each
+        // matcher's name IS the vendor identified (e.g. "cloudflare") - see FindingRepository's
+        // WAF-status query, the one consumer that reads these keys by name.
+        List<String> matcherNames = group.stream()
+                .map(NucleiFinding::matcherName)
+                .filter(n -> n != null && !n.isBlank())
+                .distinct()
+                .sorted()
+                .toList();
+        if (!matcherNames.isEmpty()) {
+            evidence.put("matcherName", matcherNames.get(0));
+            evidence.put("matcherNames", matcherNames);
+        }
+        Set<String> extracted = new LinkedHashSet<>();
+        group.forEach(r -> extracted.addAll(r.extractedResults()));
+        if (!extracted.isEmpty()) {
+            evidence.put("extractedResults", EvidenceRedaction.redactAll(List.copyOf(extracted)));
+        }
+
+        return new RawFinding(
+                "NUCLEI_" + rep.templateId(),
+                severityFor(rep.severity()),
+                Category.WEB_APP,
+                rep.name() == null ? "Nuclei finding (template " + rep.templateId() + ")" : rep.name(),
+                rep.description() == null ? "" : rep.description(),
+                assetFor(rep),
+                evidence);
     }
 
     static Severity severityFor(String nucleiSeverity) {

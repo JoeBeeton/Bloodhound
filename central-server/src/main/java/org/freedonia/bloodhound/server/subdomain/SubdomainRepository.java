@@ -53,6 +53,22 @@ public class SubdomainRepository {
     }
 
     /**
+     * The stored provenance (comma-joined source names, as last written by {@link #upsert}) of
+     * every hostname that has ever resolved - so SubdomainIngestionService can tell which
+     * previously-live hosts a failed discovery source was responsible for.
+     */
+    public java.util.Map<String, String> findSourcesOfEverResolved(UUID targetId) {
+        java.util.Map<String, String> sources = new java.util.HashMap<>();
+        jdbc.query(
+                "SELECT hostname, source FROM subdomains WHERE target_id = ? AND last_resolved_at IS NOT NULL",
+                rs -> {
+                    sources.put(rs.getString("hostname"), rs.getString("source"));
+                },
+                targetId);
+        return sources;
+    }
+
+    /**
      * Hostnames to include in a fanned-out scan payload, capped at {@code
      * limit} - ordered so subdomains never yet included in a fanout payload
      * (last_scanned_at is null) come first, then least-recently-included

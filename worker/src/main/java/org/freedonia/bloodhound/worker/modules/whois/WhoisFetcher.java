@@ -12,6 +12,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
@@ -65,20 +66,38 @@ public class WhoisFetcher {
     private final HttpClient client =
             HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)).build();
 
+    /**
+     * {@code hostname} is reduced to its registrable domain first (a no-op for the callers that
+     * already pass one - WhoisModule, typosquat candidates): registries answer for registrations,
+     * so {@code app.example.com} is asked about as {@code example.com}.
+     */
     public WhoisFields fetch(String hostname) throws ScanModuleException {
-        String tld = tldOf(hostname);
-        WhoisFields viaRdap = tryRdap(hostname, tld);
+        String domain = RegistrableDomains.registrableDomain(hostname).orElse(hostname);
+        String tld = tldOf(domain);
+        WhoisFields viaRdap = tryRdap(domain);
         if (viaRdap != null) {
             return viaRdap;
         }
-        log.info("RDAP unavailable for .{}, falling back to raw WHOIS for {}", tld, hostname);
-        return tryRawWhoisFallback(hostname, tld);
+        log.info("RDAP unavailable for .{}, falling back to raw WHOIS for {}", tld, domain);
+        return tryRawWhoisFallback(domain, tld);
     }
 
-    private WhoisFields tryRdap(String hostname, String tld) {
+    private WhoisFields tryRdap(String hostname) {
         try {
             String bootstrapJson = get(BOOTSTRAP_URL);
-            String rdapBase = RdapResponseParser.findRdapBaseUrl(bootstrapJson, tld);
+            String rdapBase = null;
+            // RFC 9224 4: the bootstrap entry with the longest matching label sequence wins. Every
+            // entry is a single TLD today, so this is the TLD in practice ("uk" for example.co.uk),
+            // but a multi-label entry would correctly take precedence if IANA ever published one.
+            for (String suffix : RegistrableDomains.selfAndAncestors(hostname, tldOf(hostname))) {
+                if (suffix.equals(hostname)) {
+                    continue;
+                }
+                rdapBase = RdapResponseParser.findRdapBaseUrl(bootstrapJson, suffix);
+                if (rdapBase != null) {
+                    break;
+                }
+            }
             if (rdapBase == null) {
                 return null;
             }
@@ -139,6 +158,7 @@ public class WhoisFetcher {
         return SafeHttpGet.readCappedUtf8(response.body(), MAX_RESPONSE_BYTES);
     }
 
+    /** The last label: what IANA's own WHOIS (and the RDAP bootstrap, in practice) is keyed by. */
     static String tldOf(String hostname) {
         int lastDot = hostname.lastIndexOf('.');
         return lastDot < 0 ? hostname : hostname.substring(lastDot + 1);
