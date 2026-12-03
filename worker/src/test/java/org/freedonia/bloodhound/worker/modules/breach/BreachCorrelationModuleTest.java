@@ -50,8 +50,31 @@ class BreachCorrelationModuleTest {
 
         assertThat(result.findings()).hasSize(1);
         assertThat(result.findings().get(0).ruleId()).isEqualTo("BREACH_EMAIL_DOMAIN_IN_KNOWN_BREACH");
-        assertThat(result.findings().get(0).affectedAsset()).isEqualTo("example.com");
+        assertThat(result.findings().get(0).affectedAsset()).isEqualTo("example.com (ExampleCorp2019)");
         assertThat(result.rawMetadata()).containsEntry("enabled", true).containsEntry("recordCount", 1);
+    }
+
+    /**
+     * One finding per breach, and each must have its own (rule, asset) key: with the bare domain as
+     * the asset, central-server's reconciler kept only the first breach and silently dropped the rest.
+     */
+    @Test
+    void severalBreaches_eachGetsADistinctAsset() throws Exception {
+        BreachCorrelationModule module = new BreachCorrelationModule(source, "real-key");
+        when(source.lookup("example.com")).thenReturn(List.of(
+                new BreachRecord("ExampleBreachA", "A", Instant.parse("2019-01-01T00:00:00Z")),
+                new BreachRecord("ExampleBreachB", "B", Instant.parse("2020-01-01T00:00:00Z")),
+                new BreachRecord("ExampleBreachC", "C", null)));
+
+        var result = module.execute(context);
+
+        assertThat(result.findings())
+                .extracting(f -> f.ruleId() + " " + f.affectedAsset())
+                .doesNotHaveDuplicates()
+                .containsExactly(
+                        "BREACH_EMAIL_DOMAIN_IN_KNOWN_BREACH example.com (ExampleBreachA)",
+                        "BREACH_EMAIL_DOMAIN_IN_KNOWN_BREACH example.com (ExampleBreachB)",
+                        "BREACH_EMAIL_DOMAIN_IN_KNOWN_BREACH example.com (ExampleBreachC)");
     }
 
     @Test

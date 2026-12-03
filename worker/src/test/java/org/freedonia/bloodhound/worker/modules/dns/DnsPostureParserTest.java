@@ -643,4 +643,293 @@ class DnsPostureParserTest {
     void tryParseSoaSerialAsDate_invalidMonthOrDay_returnsNull() {
         assertThat(DnsPostureParser.tryParseSoaSerialAsDate(2026139901L)).isNull(); // month 13
     }
+
+    // ---- UNKNOWN vs ABSENT -------------------------------------------------------------------
+    // Every lookup behind these rules can come back with no answer at all (SERVFAIL, timeout). The
+    // rules must fire on a resolver's definitive "no such record" and never on that.
+
+    /** Every input empty/false, as a fetch would produce from absent records - or from failed lookups. */
+    private static DnsRecords nothingPublished() {
+        return new DnsRecords(
+                List.of(), List.of(), false, false, false, false, false, false, List.of(), false, List.of(), List.of(),
+                null, null, List.of(), false, null, null);
+    }
+
+    private static DnsLookupCoverage unknown(DnsCheck... checks) {
+        DnsLookupCoverage.Builder builder = DnsLookupCoverage.builder();
+        for (DnsCheck check : checks) {
+            builder.unknown(check, check + " lookup");
+        }
+        return builder.build();
+    }
+
+    private static final List<String> ABSENCE_RULES = List.of(
+            "DNS_SPF_MISSING", "DNS_DMARC_MISSING", "DNS_CAA_MISSING", "DNSSEC_NOT_ENABLED", "EMAIL_MTA_STS_MISSING",
+            "EMAIL_TLS_RPT_MISSING", "EMAIL_BIMI_ABSENT", "DNS_DKIM_NOT_DETECTED");
+
+    @Test
+    void nothingPublished_definitivelyAbsent_firesEveryAbsenceRule() {
+        DnsPostureParser.Evaluation evaluation = DnsPostureParser.evaluate("example.com", nothingPublished());
+
+        assertThat(ruleIds(evaluation.findings())).containsAll(ABSENCE_RULES);
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+    }
+
+    /** The September false positive, per lookup: empty because nobody answered is not empty because absent. */
+    @Test
+    void nothingPublished_butEveryLookupUnknown_firesNoAbsenceRule_andListsThemAllUnevaluated() {
+        DnsRecords records = nothingPublished().withCoverage(unknown(DnsCheck.values()));
+
+        DnsPostureParser.Evaluation evaluation = DnsPostureParser.evaluate("example.com", records);
+
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules())
+                .containsAll(ABSENCE_RULES)
+                .containsAll(DnsPostureParser.SPF_RULES)
+                .containsAll(DnsPostureParser.DMARC_RULES)
+                .contains("DNS_MX_TO_DANGLING_HOST", "DNS_DKIM_WEAK_KEY", "DNS_SOA_SERIAL_STALE",
+                        "DNS_SOA_RETRY_EXCEEDS_REFRESH", "SUBDOMAIN_WILDCARD_DNS");
+    }
+
+    @Test
+    void eachUnknownInput_skipsOnlyItsOwnRule() {
+        assertSkippedAlone(DnsCheck.SPF, "DNS_SPF_MISSING");
+        assertSkippedAlone(DnsCheck.DMARC, "DNS_DMARC_MISSING");
+        assertSkippedAlone(DnsCheck.CAA, "DNS_CAA_MISSING");
+        assertSkippedAlone(DnsCheck.DNSKEY, "DNSSEC_NOT_ENABLED");
+        assertSkippedAlone(DnsCheck.TLS_RPT, "EMAIL_TLS_RPT_MISSING");
+        assertSkippedAlone(DnsCheck.BIMI, "EMAIL_BIMI_ABSENT");
+        assertSkippedAlone(DnsCheck.DKIM, "DNS_DKIM_NOT_DETECTED");
+    }
+
+    private static void assertSkippedAlone(DnsCheck check, String rule) {
+        DnsPostureParser.Evaluation evaluation =
+                DnsPostureParser.evaluate("example.com", nothingPublished().withCoverage(unknown(check)));
+        assertThat(ruleIds(evaluation.findings())).as(check.name()).doesNotContain(rule);
+        assertThat(evaluation.unevaluatedRules()).as(check.name()).contains(rule);
+        // every other absence rule still fires on its own definitive answer
+        ABSENCE_RULES.stream()
+                .filter(other -> !other.equals(rule))
+                .forEach(other -> assertThat(ruleIds(evaluation.findings())).as(check + " / " + other).contains(other));
+    }
+
+    /** One MX host confirmed dangling, another's lookup failed: report the first, protect the rest. */
+    @Test
+    void danglingMx_confirmedOneStillFires_whileTheRuleIsAlsoUnevaluated() {
+        DnsRecords r = compliant();
+        DnsRecords records = new DnsRecords(
+                r.txtRecords(), r.dmarcTxtRecords(), r.caaPresent(), r.dnskeyPresent(), r.mtaStsTxtPresent(),
+                r.mtaStsPolicyFilePresent(), r.tlsRptTxtPresent(), r.bimiTxtPresent(), r.dkimSelectorsFound(),
+                r.wildcardDnsDetected(), List.of("mx1.example.net"), r.danglingSpfIncludes(), r.soaSerial(),
+                r.spfLookupCount(), r.dkimRawTxtFound(), r.spfUsesPtrMechanism(), r.soaRefreshSeconds(),
+                r.soaRetrySeconds()).withCoverage(unknown(DnsCheck.MX_TARGETS));
+
+        DnsPostureParser.Evaluation evaluation = DnsPostureParser.evaluate("example.com", records);
+
+        assertThat(ruleIds(evaluation.findings())).containsExactly("DNS_MX_TO_DANGLING_HOST");
+        assertThat(evaluation.unevaluatedRules()).containsExactly("DNS_MX_TO_DANGLING_HOST");
+    }
+
+    @Test
+    void spfIncludeLookupUnknown_marksTheDanglingRuleUnevaluated() {
+        DnsPostureParser.Evaluation evaluation =
+                DnsPostureParser.evaluate("example.com", compliant().withCoverage(unknown(DnsCheck.SPF_INCLUDES)));
+
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).containsExactly("DNS_SPF_INCLUDE_DANGLING");
+    }
+
+    /** A partially-resolved include tree: within the limit so far proves nothing, over it is still over it. */
+    @Test
+    void spfWalkIncomplete_skipsLimitAndPtrUnlessAlreadyConfirmed() {
+        DnsPostureParser.Evaluation underSoFar =
+                DnsPostureParser.evaluate("example.com", compliant().withCoverage(unknown(DnsCheck.SPF_WALK)));
+        assertThat(underSoFar.findings()).isEmpty();
+        assertThat(underSoFar.unevaluatedRules())
+                .containsExactlyInAnyOrder("DNS_SPF_LOOKUP_LIMIT_EXCEEDED", "DNS_SPF_PTR_MECHANISM_DEPRECATED");
+
+        DnsRecords r = compliant();
+        DnsRecords overAlready = new DnsRecords(
+                r.txtRecords(), r.dmarcTxtRecords(), r.caaPresent(), r.dnskeyPresent(), r.mtaStsTxtPresent(),
+                r.mtaStsPolicyFilePresent(), r.tlsRptTxtPresent(), r.bimiTxtPresent(), r.dkimSelectorsFound(),
+                r.wildcardDnsDetected(), r.danglingMxHosts(), r.danglingSpfIncludes(), r.soaSerial(), 12,
+                r.dkimRawTxtFound(), true, r.soaRefreshSeconds(), r.soaRetrySeconds(), true)
+                .withCoverage(unknown(DnsCheck.SPF_WALK));
+        DnsPostureParser.Evaluation over = DnsPostureParser.evaluate("example.com", overAlready);
+        assertThat(ruleIds(over.findings()))
+                .containsExactlyInAnyOrder("DNS_SPF_LOOKUP_LIMIT_EXCEEDED", "DNS_SPF_PTR_MECHANISM_DEPRECATED");
+        assertThat(over.unevaluatedRules()).isEmpty();
+        assertThat(over.findings().get(0).evidence()).containsEntry("lookupCountIsLowerBound", true);
+    }
+
+    @Test
+    void mtaSts_firesOnEitherHalfDefinitivelyAbsent_skipsWhenTheOnlyGapIsUnknown() {
+        DnsRecords r = compliant();
+        // TXT present, policy fetch timed out: nothing definitive is missing
+        DnsRecords policyUnknown = r.withCoverage(unknown(DnsCheck.MTA_STS_POLICY));
+        DnsPostureParser.Evaluation skipped = DnsPostureParser.evaluate("example.com", policyUnknown);
+        assertThat(skipped.findings()).isEmpty();
+        assertThat(skipped.unevaluatedRules()).containsExactly("EMAIL_MTA_STS_MISSING");
+
+        // TXT lookup failed, but the policy host definitively has no valid policy: fires
+        DnsRecords txtUnknownPolicyAbsent = new DnsRecords(
+                r.txtRecords(), r.dmarcTxtRecords(), r.caaPresent(), r.dnskeyPresent(), false, false,
+                r.tlsRptTxtPresent(), r.bimiTxtPresent(), r.dkimSelectorsFound(), r.wildcardDnsDetected(),
+                r.danglingMxHosts(), r.danglingSpfIncludes(), r.soaSerial(), r.spfLookupCount(), r.dkimRawTxtFound(),
+                r.spfUsesPtrMechanism(), r.soaRefreshSeconds(), r.soaRetrySeconds(), false, false,
+                unknown(DnsCheck.MTA_STS_TXT), new MtaStsPolicyCheck.Outcome(MtaStsPolicyCheck.Status.ABSENT, "http_404"));
+        DnsPostureParser.Evaluation fired = DnsPostureParser.evaluate("example.com", txtUnknownPolicyAbsent);
+        assertThat(fired.findings()).singleElement().satisfies(f -> {
+            assertThat(f.ruleId()).isEqualTo("EMAIL_MTA_STS_MISSING");
+            assertThat(f.evidence())
+                    .containsEntry("txtPresent", "unknown")
+                    .containsEntry("policyFilePresent", false)
+                    .containsEntry("policyResult", "http_404");
+        });
+        assertThat(fired.unevaluatedRules()).isEmpty();
+    }
+
+    /** "Missing" findings now carry what was asked and what came back, where the fetch recorded it. */
+    @Test
+    void missingFinding_carriesTheLookupThatProvedIt() {
+        DnsLookupCoverage coverage = DnsLookupCoverage.builder()
+                .record(DnsCheck.DMARC, new DnsLookupStatus(
+                        "_dmarc.example.com", "TXT", org.freedonia.bloodhound.worker.modules.common.FallbackDnsLookup.Outcome.NXDOMAIN,
+                        0, "public (1.1.1.1)"))
+                .build();
+        DnsRecords r = compliant();
+        DnsRecords records = new DnsRecords(
+                r.txtRecords(), List.of(), r.caaPresent(), r.dnskeyPresent(), r.mtaStsTxtPresent(),
+                r.mtaStsPolicyFilePresent(), r.tlsRptTxtPresent(), r.bimiTxtPresent(), r.dkimSelectorsFound(),
+                r.wildcardDnsDetected(), r.danglingMxHosts(), r.danglingSpfIncludes(), r.soaSerial(),
+                r.spfLookupCount(), r.dkimRawTxtFound(), r.spfUsesPtrMechanism(), r.soaRefreshSeconds(),
+                r.soaRetrySeconds()).withCoverage(coverage);
+
+        assertThat(DnsPostureParser.parse("example.com", records)).singleElement().satisfies(f -> {
+            assertThat(f.ruleId()).isEqualTo("DNS_DMARC_MISSING");
+            assertThat(f.evidence())
+                    .containsEntry("queriedName", "_dmarc.example.com")
+                    .containsEntry("recordType", "TXT")
+                    .containsEntry("rcode", "NXDOMAIN")
+                    .containsEntry("resolver", "public (1.1.1.1)");
+        });
+    }
+
+    @Test
+    void positiveRulesWithUnknownInputs_areUnevaluatedRatherThanSilentlyClear() {
+        DnsPostureParser.Evaluation evaluation = DnsPostureParser.evaluate(
+                "example.com", compliant().withCoverage(unknown(DnsCheck.SOA, DnsCheck.WILDCARD)));
+
+        assertThat(evaluation.unevaluatedRules())
+                .containsExactlyInAnyOrder("DNS_SOA_SERIAL_STALE", "DNS_SOA_RETRY_EXCEEDS_REFRESH", "SUBDOMAIN_WILDCARD_DNS");
+    }
+
+    // ---- Sub-domain target inheriting the organizational domain's DMARC record (RFC 7489 6.6.3) ----
+
+    /** app.example.com with no _dmarc record of its own and {@code orgRecord} at _dmarc.example.com. */
+    private static DnsRecords subdomainInheriting(String orgRecord) {
+        DnsRecords own = withDmarc("not a dmarc record");
+        return own.withRegistrableContext("example.com", List.of(orgRecord), "example.com",
+                List.of("app.example.com", "example.com"), "example.com");
+    }
+
+    @Test
+    void inheritedStrictPolicy_producesNoDmarcFindings() {
+        List<RawFinding> findings = DnsPostureParser.parse(
+                "app.example.com", subdomainInheriting("v=DMARC1; p=reject; rua=mailto:d@example.com"));
+
+        assertThat(ruleIds(findings)).noneMatch(id -> id.contains("DMARC"));
+    }
+
+    @Test
+    void inheritedSubdomainPolicyNone_isPolicyNone_onTheOrgRecord_notAlsoSubdomainWeaker() {
+        List<RawFinding> findings = DnsPostureParser.parse(
+                "app.example.com", subdomainInheriting("v=DMARC1; p=reject; sp=none; rua=mailto:d@example.com"));
+
+        assertThat(ruleIds(findings)).contains("DNS_DMARC_POLICY_NONE")
+                .doesNotContain("DNS_DMARC_SUBDOMAIN_POLICY_WEAKER", "DNS_DMARC_MISSING");
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("DNS_DMARC_POLICY_NONE")).singleElement()
+                .satisfies(f -> {
+                    assertThat(f.affectedAsset()).isEqualTo("_dmarc.example.com");
+                    assertThat(f.evidence()).containsEntry("appliedTag", "sp")
+                            .containsEntry("policySource", "_dmarc.example.com")
+                            .containsEntry("inheritedBy", "app.example.com");
+                });
+    }
+
+    /** sp= is what applies to a sub-domain: p=none with sp=reject is enforced here. */
+    @Test
+    void inheritedStrictSubdomainPolicy_overridesAWeakMainPolicy() {
+        List<RawFinding> findings = DnsPostureParser.parse(
+                "app.example.com", subdomainInheriting("v=DMARC1; p=none; sp=reject; rua=mailto:d@example.com"));
+
+        assertThat(ruleIds(findings)).doesNotContain("DNS_DMARC_POLICY_NONE");
+    }
+
+    @Test
+    void inheritedMainPolicyNone_withoutSp_isPolicyNone() {
+        List<RawFinding> findings = DnsPostureParser.parse(
+                "app.example.com", subdomainInheriting("v=DMARC1; p=none; rua=mailto:d@example.com"));
+
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("DNS_DMARC_POLICY_NONE")).singleElement()
+                .satisfies(f -> assertThat(f.evidence()).containsEntry("appliedTag", "p"));
+    }
+
+    @Test
+    void inheritedRecordWithoutRuaAndLowPct_reportsBoth_onTheOrgRecord() {
+        List<RawFinding> findings = DnsPostureParser.parse(
+                "app.example.com", subdomainInheriting("v=DMARC1; p=quarantine; pct=50"));
+
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("EMAIL_DMARC_RUA_MISSING")
+                        || f.ruleId().equals("EMAIL_DMARC_PCT_BELOW_100"))
+                .hasSize(2)
+                .allSatisfy(f -> assertThat(f.affectedAsset()).isEqualTo("_dmarc.example.com"));
+    }
+
+    @Test
+    void noRecordAtEitherName_isMissing_keyedOnTheTargetsOwnDmarcName() {
+        DnsRecords records = withDmarc("not a dmarc record")
+                .withRegistrableContext("example.com", List.of(), null, List.of(), "example.com");
+
+        assertThat(DnsPostureParser.parse("app.example.com", records))
+                .filteredOn(f -> f.ruleId().equals("DNS_DMARC_MISSING")).singleElement()
+                .satisfies(f -> assertThat(f.affectedAsset()).isEqualTo("_dmarc.app.example.com"));
+    }
+
+    @Test
+    void orgLookupFailed_everyDmarcRuleUnevaluated() {
+        DnsRecords records = withDmarc("not a dmarc record")
+                .withRegistrableContext("example.com", List.of(), null, List.of(), "example.com")
+                .withCoverage(DnsLookupCoverage.builder().unknown(DnsCheck.DMARC_ORG, "_dmarc.example.com TXT").build());
+
+        DnsPostureParser.Evaluation evaluation = DnsPostureParser.evaluate("app.example.com", records);
+
+        assertThat(ruleIds(evaluation.findings())).noneMatch(id -> id.contains("DMARC"));
+        assertThat(evaluation.unevaluatedRules()).containsAll(DnsPostureParser.DMARC_RULES);
+    }
+
+    @Test
+    void ownRecordOnASubdomain_isJudgedAsBefore_includingSubdomainWeaker() {
+        DnsRecords records = withDmarc("v=DMARC1; p=reject; sp=none; rua=mailto:d@example.com");
+
+        List<RawFinding> findings = DnsPostureParser.parse("app.example.com", records);
+
+        assertThat(findings).filteredOn(f -> f.ruleId().equals("DNS_DMARC_SUBDOMAIN_POLICY_WEAKER")).singleElement()
+                .satisfies(f -> assertThat(f.affectedAsset()).isEqualTo("_dmarc.app.example.com"));
+    }
+
+    @Test
+    void soaFindings_onASubdomainTarget_nameTheZone() {
+        DnsRecords r = compliant();
+        DnsRecords records = new DnsRecords(
+                r.txtRecords(), r.dmarcTxtRecords(), r.caaPresent(), r.dnskeyPresent(), r.mtaStsTxtPresent(),
+                r.mtaStsPolicyFilePresent(), r.tlsRptTxtPresent(), r.bimiTxtPresent(), r.dkimSelectorsFound(),
+                r.wildcardDnsDetected(), r.danglingMxHosts(), r.danglingSpfIncludes(), 2026010101L,
+                r.spfLookupCount(), r.dkimRawTxtFound(), r.spfUsesPtrMechanism(), 900L, 900L)
+                .withRegistrableContext(null, List.of(), "example.com", List.of(), "example.com");
+
+        assertThat(DnsPostureParser.parse("app.example.com", records))
+                .filteredOn(f -> f.ruleId().equals("DNS_SOA_RETRY_EXCEEDS_REFRESH")).singleElement()
+                .satisfies(f -> assertThat(f.affectedAsset()).isEqualTo("example.com"));
+    }
 }

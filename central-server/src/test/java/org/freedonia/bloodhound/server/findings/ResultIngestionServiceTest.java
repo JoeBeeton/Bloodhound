@@ -1,5 +1,6 @@
 package org.freedonia.bloodhound.server.findings;
 
+import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -19,8 +20,12 @@ import org.freedonia.bloodhound.server.target.Target;
 import org.freedonia.bloodhound.server.target.TargetRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.extension.ExtendWith;
+import org.springframework.boot.test.system.CapturedOutput;
+import org.springframework.boot.test.system.OutputCaptureExtension;
 import org.springframework.dao.DuplicateKeyException;
 
+@ExtendWith(OutputCaptureExtension.class)
 class ResultIngestionServiceTest {
 
     private final FindingRepository repository = mock(FindingRepository.class);
@@ -129,6 +134,52 @@ class ResultIngestionServiceTest {
         verify(repository, times(0)).insert(eq(scanRunId), eq(targetId), eq("DNS_POSTURE"), eq(null), eq(nowDisabled));
     }
 
+    /** A transient lookup failure must not flip a real open finding to RESOLVED (and recreate it next run). */
+    @Test
+    void openFindingOfAnUnevaluatedRule_isNotResolved() {
+        UUID dmarcId = UUID.randomUUID();
+        UUID caaId = UUID.randomUUID();
+        when(repository.findOpenKeys(targetId, "DNS_POSTURE", null)).thenReturn(List.of(
+                new OpenFindingKey(dmarcId, "DNS_DMARC_MISSING", "_dmarc.example.com"),
+                new OpenFindingKey(caaId, "DNS_CAA_MISSING", "example.com")));
+
+        service.ingest(scanRunId, targetId, "DNS_POSTURE", null, List.of(), null, Set.of("DNS_DMARC_MISSING"));
+
+        verify(repository).resolve(List.of(caaId));
+    }
+
+    /** Disabling a rule resolves its open findings even in a run that could not evaluate it. */
+    @Test
+    void disabledRule_resolvesEvenWhenReportedUnevaluated() {
+        UUID openId = UUID.randomUUID();
+        when(repository.findOpenKeys(targetId, "DNS_POSTURE", null))
+                .thenReturn(List.of(new OpenFindingKey(openId, "DNS_DMARC_MISSING", "_dmarc.example.com")));
+        when(ruleWeightRepository.findDisabledRuleIds(organizationId)).thenReturn(Set.of("DNS_DMARC_MISSING"));
+
+        service.ingest(scanRunId, targetId, "DNS_POSTURE", null, List.of(), null, Set.of("DNS_DMARC_MISSING"));
+
+        verify(repository).resolve(List.of(openId));
+    }
+
+    /** The per-host form: protects only the named host, and a disabled rule still resolves there. */
+    @Test
+    void unevaluatedRulesByHost_protectOnlyThatHost_andDisablingStillWins() {
+        UUID downCsp = UUID.randomUUID();
+        UUID downXfo = UUID.randomUUID();
+        UUID upCsp = UUID.randomUUID();
+        when(repository.findOpenKeys(targetId, "HTTP_HEADERS", null)).thenReturn(List.of(
+                new OpenFindingKey(downCsp, "HEADER_CSP_MISSING", "api.example.com"),
+                new OpenFindingKey(downXfo, "HEADER_XFO_MISSING", "api.example.com"),
+                new OpenFindingKey(upCsp, "HEADER_CSP_MISSING", "www.example.com")));
+        when(ruleWeightRepository.findDisabledRuleIds(organizationId)).thenReturn(Set.of("HEADER_XFO_MISSING"));
+
+        service.ingest(
+                scanRunId, targetId, "HTTP_HEADERS", null, List.of(), null, Set.of(),
+                Map.of("api.example.com", Set.of("HEADER_CSP_MISSING", "HEADER_XFO_MISSING")));
+
+        verify(repository).resolve(List.of(downXfo, upCsp));
+    }
+
     @Test
     void disabledRuleIdsAreLookedUpForTheTargetsOwnOrganization_notGlobally() {
         // The actual security-relevant assertion: a review found the first version of the
@@ -179,5 +230,36 @@ class ResultIngestionServiceTest {
         verify(repository).insert(scanRunId, targetId, "NUCLEI_SCAN", "a.example.com", fresh);
         // The host-A finding not reproduced this run IS resolved - that's still correct within scope.
         verify(repository).resolve(List.of(hostAOpen.id()));
+    }
+
+    /**
+     * A second, different finding with an already-seen (rule, asset) key is dropped by the
+     * reconciler - that is how every TECH_* finding but one per host went missing without anyone
+     * noticing. The drop must at least be loud.
+     */
+    @Test
+    void differentFindingsSharingAKey_warnWithRuleAndAsset(CapturedOutput output) {
+        when(repository.findOpenKeys(targetId, "CVE_CORRELATION", null)).thenReturn(List.of());
+        FindingPayload first = new FindingPayload("TECH_KNOWN_CVE", "HIGH", "EXPOSURE", "nginx", "d", "example.com", Map.of());
+        FindingPayload second = new FindingPayload("TECH_KNOWN_CVE", "HIGH", "EXPOSURE", "PHP", "d", "example.com", Map.of());
+
+        service.ingest(scanRunId, targetId, "CVE_CORRELATION", null, List.of(first, second));
+
+        verify(repository).insert(scanRunId, targetId, "CVE_CORRELATION", null, first);
+        verify(repository, times(0)).insert(eq(scanRunId), eq(targetId), eq("CVE_CORRELATION"), eq(null), eq(second));
+        assertThat(output.getOut())
+                .contains("WARN")
+                .contains("CVE_CORRELATION")
+                .contains("TECH_KNOWN_CVE example.com");
+    }
+
+    @Test
+    void identicalDuplicates_noWarning(CapturedOutput output) {
+        when(repository.findOpenKeys(targetId, "DOCUMENT_METADATA", null)).thenReturn(List.of());
+        FindingPayload doc = payload("DOCUMENT_METADATA_AUTHOR", "https://example.com/a.pdf");
+
+        service.ingest(scanRunId, targetId, "DOCUMENT_METADATA", null, List.of(doc, doc));
+
+        assertThat(output.getOut()).doesNotContain("same (rule, asset) key");
     }
 }

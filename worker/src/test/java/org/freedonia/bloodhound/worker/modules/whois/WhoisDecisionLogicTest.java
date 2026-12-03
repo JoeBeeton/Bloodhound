@@ -132,4 +132,19 @@ class WhoisDecisionLogicTest {
         assertThat(findings).extracting(RawFinding::ruleId)
                 .containsExactlyInAnyOrder("WHOIS_EXPIRY_APPROACHING", "WHOIS_NO_TRANSFER_LOCK");
     }
+
+    @Test
+    void lookupDomain_isTheRegistrableDomain() {
+        assertThat(WhoisDecisionLogic.lookupDomain("example.com")).contains("example.com");
+        assertThat(WhoisDecisionLogic.lookupDomain("app.example.com")).contains("example.com");
+        assertThat(WhoisDecisionLogic.lookupDomain("www.example.co.uk")).contains("example.co.uk");
+    }
+
+    /** foo.github.io's registration is the platform's, not the customer's - nothing to look up. */
+    @Test
+    void lookupDomain_privateSuffixPublicSuffixAndIpLiteral_skipped() {
+        assertThat(WhoisDecisionLogic.lookupDomain("foo.github.io")).isEmpty();
+        assertThat(WhoisDecisionLogic.lookupDomain("co.uk")).isEmpty();
+        assertThat(WhoisDecisionLogic.lookupDomain("192.0.2.10")).isEmpty();
+    }
 }

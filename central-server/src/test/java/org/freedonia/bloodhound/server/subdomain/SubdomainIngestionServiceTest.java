@@ -5,6 +5,7 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
@@ -13,6 +14,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
+import org.freedonia.bloodhound.server.findings.FindingReconciler;
+import org.freedonia.bloodhound.server.findings.OpenFindingKey;
+import org.freedonia.bloodhound.server.findings.ReconciliationPlan;
 import org.junit.jupiter.api.Test;
 
 class SubdomainIngestionServiceTest {
@@ -192,5 +196,181 @@ class SubdomainIngestionServiceTest {
                 List.of());
 
         assertThat(findings).hasSize(2);
+    }
+
+    // ---- tri-state resolution: UNKNOWN (no DNS answer) is not "no longer resolving" -------------
+
+    private static Map<String, Object> entry(String host, String resolution, List<String> ips, String source) {
+        return Map.of("hostname", host, "ipAddresses", ips, "resolution", resolution, "source", source);
+    }
+
+    /** What the reconciler does with this run's output for one open STALE finding on {@code host}. */
+    private static ReconciliationPlan reconcileOpenStale(UUID openId, String host, SubdomainIngestionService.Ingestion ingestion) {
+        return FindingReconciler.reconcile(
+                List.of(new OpenFindingKey(openId, "SUBDOMAIN_STALE_NOT_RESOLVING", host)),
+                ingestion.findings(),
+                null,
+                ingestion.unevaluatedRules(),
+                ingestion.unevaluatedRulesByHost());
+    }
+
+    @Test
+    void unknownResolutionOnAPreviouslyLiveHost_raisesNoStale_andKeepsTheOpenOneOpen() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("app.example.com"));
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(entry("app.example.com", "UNKNOWN", List.of(), "CRTSH"))),
+                List.of());
+
+        assertThat(ingestion.findings()).isEmpty();
+        assertThat(ingestion.unevaluatedRulesByHost())
+                .containsEntry("app.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING"));
+        UUID openId = UUID.randomUUID();
+        assertThat(reconcileOpenStale(openId, "app.example.com", ingestion).toResolve()).isEmpty();
+    }
+
+    @Test
+    void unknownResolution_leavesLivenessExactlyAsItWas() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("app.example.com"));
+
+        service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(entry("app.example.com", "UNKNOWN", List.of(), "CRTSH"))),
+                List.of());
+
+        // trustResolution=false: is_active, last_resolved_at and the stored IPs are not touched,
+        // so the host stays in the Tier 1/2 fan-out rather than dropping out on one bad lookup.
+        verify(repository).upsert(eq(targetId), eq("app.example.com"), eq("CRTSH"), any(), isNull(), eq(false));
+        verify(repository, never()).upsert(any(), eq("app.example.com"), any(), any(), any(), eq(true));
+    }
+
+    @Test
+    void unknownResolutionOnANeverResolvedHost_isNotNew() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of());
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(entry("fresh.example.com", "UNKNOWN", List.of(), "CRTSH"))),
+                List.of());
+
+        assertThat(ingestion.findings()).isEmpty();
+    }
+
+    @Test
+    void definitiveNotResolving_stillRaisesStale_andIsNotProtected() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("old.example.com"));
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(entry("old.example.com", "NOT_RESOLVING", List.of(), "CRTSH"))),
+                List.of());
+
+        assertThat(ingestion.findings()).extracting(FindingPayload::ruleId).containsExactly("SUBDOMAIN_STALE_NOT_RESOLVING");
+        assertThat(ingestion.unevaluatedRulesByHost()).isEmpty();
+        verify(repository).upsert(eq(targetId), eq("old.example.com"), eq("CRTSH"), any(), isNull(), eq(true));
+    }
+
+    @Test
+    void definitivelyResolvingAgain_resolvesTheOpenStaleFinding() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("old.example.com"));
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(entry("old.example.com", "RESOLVED", List.of("203.0.113.4"), "CRTSH"))),
+                List.of());
+
+        UUID openId = UUID.randomUUID();
+        assertThat(reconcileOpenStale(openId, "old.example.com", ingestion).toResolve()).containsExactly(openId);
+    }
+
+    /** Ten failed lookups are ten UNKNOWN hosts, handled per host - not an outage of definitive answers. */
+    @Test
+    void unknownHostsDoNotCountTowardsTheOutageGuard() {
+        Set<String> hosts = new java.util.HashSet<>();
+        List<Map<String, Object>> entries = new java.util.ArrayList<>();
+        for (int i = 0; i < SubdomainIngestionService.RESOLVER_OUTAGE_MIN_HOSTS; i++) {
+            String h = "h" + i + ".example.com";
+            hosts.add(h);
+            entries.add(entry(h, "UNKNOWN", List.of(), "SUBFINDER"));
+        }
+        entries.add(entry("gone.example.com", "NOT_RESOLVING", List.of(), "SUBFINDER"));
+        hosts.add("gone.example.com");
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(hosts);
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(targetId, Map.of("subdomains", entries), List.of());
+
+        assertThat(ingestion.unevaluatedRules()).isEmpty();
+        assertThat(ingestion.findings()).extracting(FindingPayload::affectedAsset).containsExactly("gone.example.com");
+        assertThat(ingestion.unevaluatedRulesByHost()).hasSize(SubdomainIngestionService.RESOLVER_OUTAGE_MIN_HOSTS);
+    }
+
+    /**
+     * The outage guard used to stop raising STALE but let the reconciler resolve every STALE
+     * finding already open - and the next healthy run re-created them all.
+     */
+    @Test
+    void resolverOutage_keepsEveryOpenStaleFindingOpen() {
+        Set<String> hosts = new java.util.HashSet<>();
+        List<Map<String, Object>> entries = new java.util.ArrayList<>();
+        for (int i = 0; i < SubdomainIngestionService.RESOLVER_OUTAGE_MIN_HOSTS; i++) {
+            String h = "h" + i + ".example.com";
+            hosts.add(h);
+            entries.add(entry(h, "NOT_RESOLVING", List.of(), "SUBFINDER"));
+        }
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(hosts);
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(targetId, Map.of("subdomains", entries), List.of());
+
+        assertThat(ingestion.unevaluatedRules()).containsExactly("SUBDOMAIN_STALE_NOT_RESOLVING");
+        UUID openId = UUID.randomUUID();
+        assertThat(reconcileOpenStale(openId, "h3.example.com", ingestion).toResolve()).isEmpty();
+    }
+
+    // ---- a failed discovery source must not shrink the known set --------------------------------
+
+    @Test
+    void hostOnlyAFailedSourceKnew_keepsItsOpenStaleFinding() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("ct-only.example.com", "both.example.com"));
+        when(repository.findSourcesOfEverResolved(targetId))
+                .thenReturn(Map.of("ct-only.example.com", "CRTSH", "both.example.com", "CRTSH,SUBFINDER"));
+
+        // crt.sh failed this run; subfinder rediscovered only one of the two hosts.
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of(
+                        "subdomains", List.of(entry("other.example.com", "RESOLVED", List.of("203.0.113.8"), "SUBFINDER")),
+                        "failedSources", List.of("CRTSH")),
+                List.of());
+
+        assertThat(ingestion.unevaluatedRulesByHost())
+                .containsEntry("ct-only.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING"))
+                .containsEntry("both.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING"));
+        UUID openId = UUID.randomUUID();
+        assertThat(reconcileOpenStale(openId, "ct-only.example.com", ingestion).toResolve()).isEmpty();
+    }
+
+    @Test
+    void hostMissingWhileAllItsSourcesSucceeded_isGenuinelyGone_andItsStaleResolves() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of("sf-only.example.com"));
+        when(repository.findSourcesOfEverResolved(targetId)).thenReturn(Map.of("sf-only.example.com", "SUBFINDER"));
+
+        SubdomainIngestionService.Ingestion ingestion = service.ingest(
+                targetId,
+                Map.of("subdomains", List.of(), "failedSources", List.of("CRTSH")),
+                List.of());
+
+        assertThat(ingestion.unevaluatedRulesByHost()).isEmpty();
+        UUID openId = UUID.randomUUID();
+        assertThat(reconcileOpenStale(openId, "sf-only.example.com", ingestion).toResolve()).containsExactly(openId);
+    }
+
+    @Test
+    void noFailedSources_neverLooksUpProvenance() {
+        when(repository.findHostnamesEverResolved(targetId)).thenReturn(Set.of());
+
+        service.ingest(targetId, Map.of("subdomains", List.of()), List.of());
+
+        verify(repository, never()).findSourcesOfEverResolved(any());
     }
 }

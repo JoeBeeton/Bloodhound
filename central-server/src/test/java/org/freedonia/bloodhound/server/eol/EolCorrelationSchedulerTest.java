@@ -17,6 +17,8 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
+import org.freedonia.bloodhound.server.findings.FindingRepository;
+import org.freedonia.bloodhound.server.findings.OpenFindingKey;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
 import org.freedonia.bloodhound.server.jobqueue.ScanJobRepository;
 import org.freedonia.bloodhound.server.jobqueue.ScanRun;
@@ -39,9 +41,11 @@ class EolCorrelationSchedulerTest {
     private final ScanJobRepository scanJobRepository = mock(ScanJobRepository.class);
     private final ScanRunService scanRunService = mock(ScanRunService.class);
     private final ResultIngestionService resultIngestionService = mock(ResultIngestionService.class);
+    private final FindingRepository findingRepository = mock(FindingRepository.class);
 
     private final EolCorrelationScheduler scheduler = new EolCorrelationScheduler(
-            endOfLifeClient, cacheRepository, scanRunRepository, scanJobRepository, scanRunService, resultIngestionService);
+            endOfLifeClient, cacheRepository, scanRunRepository, scanJobRepository, scanRunService, resultIngestionService,
+            findingRepository);
 
     private static final UUID TARGET_ID = UUID.randomUUID();
 
@@ -56,7 +60,7 @@ class EolCorrelationSchedulerTest {
         FindingPayload finding = findings.get(0);
         assertThat(finding.ruleId()).isEqualTo("TECH_EOL_SOFTWARE_DETECTED");
         assertThat(finding.severity()).isEqualTo("MEDIUM");
-        assertThat(finding.affectedAsset()).isEqualTo("example.com");
+        assertThat(finding.affectedAsset()).isEqualTo("example.com (nginx)");
         assertThat(finding.evidence())
                 .containsEntry("technology", "nginx")
                 .containsEntry("version", "1.29.5")
@@ -169,5 +173,77 @@ class EolCorrelationSchedulerTest {
         scheduler.synthesizeFindings();
 
         verify(cacheRepository, never()).findAllReleases();
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<FindingPayload> synthesizeAndCapture(List<EolCandidate> candidates, Map<String, List<EolRelease>> releases) {
+        when(cacheRepository.findEolCandidates(any())).thenReturn(candidates);
+        when(cacheRepository.findAllReleases()).thenReturn(releases);
+        when(cacheRepository.fetchedAtByProduct()).thenReturn(Map.of());
+        when(scanRunRepository.findLastStartedAt(TARGET_ID, "EOL_CORRELATION")).thenReturn(Optional.empty());
+        when(scanRunRepository.insert(eq(TARGET_ID), anyString(), any())).thenReturn(stubRun(TARGET_ID));
+
+        scheduler.synthesizeFindings();
+
+        org.mockito.ArgumentCaptor<List<FindingPayload>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(resultIngestionService).ingest(any(), eq(TARGET_ID), eq("EOL_CORRELATION"), any(), captor.capture());
+        return captor.getValue();
+    }
+
+    /** Was: one bare-host asset for every technology, so the reconciler kept one EOL finding per host per rule. */
+    @Test
+    void severalEolTechnologiesOnOneHost_allSurviveReconciliation_forBothRules() {
+        EolRelease eol = new EolRelease("1", true, LocalDate.now().minusDays(10), false, "1.9");
+        EolRelease approaching = new EolRelease("2", false, LocalDate.now().plusDays(30), true, "2.9");
+        List<FindingPayload> ingested = synthesizeAndCapture(
+                List.of(
+                        new EolCandidate(TARGET_ID, "example.com", "nginx", "1.1"),
+                        new EolCandidate(TARGET_ID, "example.com", "PHP", "1.2"),
+                        new EolCandidate(TARGET_ID, "example.com", "jQuery", "2.1"),
+                        new EolCandidate(TARGET_ID, "example.com", "Angular", "2.2")),
+                Map.of(
+                        "nginx", List.of(eol),
+                        "PHP", List.of(eol),
+                        "jQuery", List.of(approaching),
+                        "Angular", List.of(approaching)));
+
+        var plan = org.freedonia.bloodhound.server.findings.FindingReconciler.reconcile(List.of(), ingested);
+
+        assertThat(plan.collisions()).isEmpty();
+        assertThat(plan.toInsert()).extracting(f -> f.ruleId() + " " + f.affectedAsset())
+                .containsExactlyInAnyOrder(
+                        "TECH_EOL_SOFTWARE_DETECTED example.com (nginx)",
+                        "TECH_EOL_SOFTWARE_DETECTED example.com (PHP)",
+                        "TECH_EOL_APPROACHING example.com (jQuery)",
+                        "TECH_EOL_APPROACHING example.com (Angular)");
+    }
+
+    @Test
+    void sameTechnologyAtTwoEolVersionsOnOneHost_eachVersionGetsItsOwnAsset() {
+        EolRelease eol = new EolRelease("1", true, LocalDate.now().minusDays(10), false, "1.9");
+        List<FindingPayload> ingested = synthesizeAndCapture(
+                List.of(
+                        new EolCandidate(TARGET_ID, "example.com", "jQuery", "1.11.0"),
+                        new EolCandidate(TARGET_ID, "example.com", "jQuery", "1.12.4")),
+                Map.of("jQuery", List.of(eol)));
+
+        assertThat(ingested).extracting(FindingPayload::affectedAsset)
+                .containsExactlyInAnyOrder("example.com (jQuery 1.11.0)", "example.com (jQuery 1.12.4)");
+    }
+
+    /** A TECH_EOL_* finding whose fingerprint has gone, on a target with no candidate left: resolved now, not never. */
+    @Test
+    @SuppressWarnings("unchecked")
+    void targetWithNoCandidateLeftButAnOpenFinding_isReSynthesizedEmpty() {
+        when(cacheRepository.findEolCandidates(any())).thenReturn(List.of());
+        when(findingRepository.findOpenKeysByModuleForActiveTargets("EOL_CORRELATION")).thenReturn(Map.of(
+                TARGET_ID, List.of(new OpenFindingKey(UUID.randomUUID(), "TECH_EOL_SOFTWARE_DETECTED", "example.com (PHP)"))));
+        when(scanRunRepository.insert(eq(TARGET_ID), anyString(), any())).thenReturn(stubRun(TARGET_ID));
+
+        scheduler.synthesizeFindings();
+
+        org.mockito.ArgumentCaptor<List<FindingPayload>> captor = org.mockito.ArgumentCaptor.forClass(List.class);
+        verify(resultIngestionService).ingest(any(), eq(TARGET_ID), eq("EOL_CORRELATION"), any(), captor.capture());
+        assertThat(captor.getValue()).isEmpty();
     }
 }

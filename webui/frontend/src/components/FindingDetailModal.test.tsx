@@ -69,6 +69,21 @@ describe("FindingDetailModal - evidence", () => {
     expect(screen.queryByRole("link", { name: "200" })).not.toBeInTheDocument();
   });
 
+  it("renders a per-host ZAP finding's url list one per line, each linked, unsafe schemes not", () => {
+    renderModal(
+      finding({
+        affectedAsset: "app.example.com",
+        evidence: { urls: ["https://app.example.com/", "https://app.example.com/a", "javascript:alert(1)"], urlCount: 3 },
+      }),
+    );
+
+    expect(screen.getByRole("link", { name: "https://app.example.com/" })).toHaveAttribute("href", "https://app.example.com/");
+    expect(screen.getByRole("link", { name: "https://app.example.com/a" })).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "javascript:alert(1)" })).not.toBeInTheDocument();
+    expect(screen.getByText("javascript:alert(1)")).toBeInTheDocument();
+    expect(screen.queryByText(/\["https/)).not.toBeInTheDocument();
+  });
+
   it("does not linkify a non-http(s) string even if evidence calls it a url", () => {
     renderModal(finding({ evidence: { url: "javascript:alert(1)" } }));
 

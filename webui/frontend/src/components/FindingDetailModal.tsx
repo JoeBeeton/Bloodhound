@@ -43,12 +43,37 @@ async function reopenFinding(id: string): Promise<void> {
 
 /** True for any evidence/affectedAsset value worth rendering as a clickable link rather than
  * plain text - e.g. ExposedPathDecisionLogic's "url" evidence, BucketBruteForceModule's
- * "checkUrl", or ZapAlertMapper/NucleiFindingMapper's affectedAsset (both set it to the exact
- * URL the alert/match came from, not just a bare hostname). Every such value here is a URL this
+ * "checkUrl", NucleiFindingMapper's affectedAsset (the exact URL matched), ZapAlertMapper's
+ * per-URL affectedAsset, or the "urls" list a per-host ZAP finding carries in evidence (see
+ * evidenceValue below). Every such value here is a URL this
  * app's own worker constructed and requested against an already-tracked target, not arbitrary
  * attacker text, and the http(s):// prefix check rules out a javascript: URI. */
 function isLinkableUrl(value: unknown): value is string {
   return typeof value === "string" && /^https?:\/\//.test(value);
+}
+
+function evidenceLink(url: string) {
+  return (
+    <a href={url} target="_blank" rel="noopener noreferrer" className="text-neon-cyan hover:underline">
+      {url}
+    </a>
+  );
+}
+
+/** A list of strings (a per-host ZAP finding's affected "urls", nuclei's "matcherNames") reads as one
+ * item per line, URLs linked, rather than as a raw JSON array. */
+function evidenceValue(value: unknown) {
+  if (isLinkableUrl(value)) return evidenceLink(value);
+  if (Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string")) {
+    return (
+      <ul>
+        {(value as string[]).map((v) => (
+          <li key={v}>{isLinkableUrl(v) ? evidenceLink(v) : v}</li>
+        ))}
+      </ul>
+    );
+  }
+  return typeof value === "object" ? JSON.stringify(value) : String(value);
 }
 
 const SEVERITY_TEXT: Record<Severity, string> = {
@@ -297,15 +322,7 @@ export function FindingDetailModal({ finding, onClose }: { finding: Finding | Or
               <div key={key} className="flex gap-2 font-mono text-xs">
                 <dt className="shrink-0 text-slate-500">{key}:</dt>
                 <dd className="break-all text-slate-300">
-                  {isLinkableUrl(value) ? (
-                    <a href={value} target="_blank" rel="noopener noreferrer" className="text-neon-cyan hover:underline">
-                      {value}
-                    </a>
-                  ) : typeof value === "object" ? (
-                    JSON.stringify(value)
-                  ) : (
-                    String(value)
-                  )}
+                  {evidenceValue(value)}
                 </dd>
               </div>
             ))}

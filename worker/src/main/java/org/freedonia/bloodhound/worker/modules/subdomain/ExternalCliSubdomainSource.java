@@ -18,11 +18,13 @@ import org.slf4j.LoggerFactory;
  * sources (subfinder today; amass or others could follow the same shape).
  * Mirrors the hard-timeout / concurrent-stderr-drain pattern this codebase's
  * other subprocess-invoking modules use, to avoid the exact pipe-buffer
- * deadlock class those had to find and fix. Unlike CrtShSource - which treats a failed fetch as
- * a hard module failure - a missing/failing external binary here is treated
- * as "this source found nothing": SubdomainEnumModule aggregates several
- * sources, and one flaky/absent CLI tool shouldn't fail the whole scan when
- * other sources can still contribute.
+ * deadlock class those had to find and fix. A missing, timed-out or failed
+ * binary throws, like CrtShSource's failed fetch: SubdomainEnumModule still
+ * carries on with the other sources (one flaky CLI tool doesn't fail the scan),
+ * but names this one as failed. It used to return an empty list - "found
+ * nothing" - which made every hostname only this tool knew about vanish from
+ * the run, so central-server auto-resolved their open stale-subdomain findings
+ * and re-created them on the next good run.
  */
 public abstract class ExternalCliSubdomainSource implements SubdomainSource {
 
@@ -68,8 +70,14 @@ public abstract class ExternalCliSubdomainSource implements SubdomainSource {
         return false;
     }
 
+    /**
+     * @throws IOException when the tool could not produce a result this run (missing binary,
+     *     hard timeout, non-zero exit with no output, interrupted) - see the class javadoc. A
+     *     domain refused by {@link #isUnsafeToScan} is a deliberate, stable "nothing to report"
+     *     and returns an empty list instead.
+     */
     @Override
-    public List<String> discover(String rootDomain) {
+    public List<String> discover(String rootDomain) throws IOException {
         if (isUnsafeToScan(rootDomain)) {
             log.warn("{} skipped for {} - resolves to a private/loopback/reserved address", sourceName(), rootDomain);
             return List.of();
@@ -122,22 +130,15 @@ public abstract class ExternalCliSubdomainSource implements SubdomainSource {
             // throws IllegalThreadStateException on a still-alive process.
             boolean reaped = process.waitFor(2, TimeUnit.SECONDS);
             if (timedOut.get() || !reaped) {
-                log.warn("{} timed out after {}s for {}", sourceName(), HARD_TIMEOUT_SECONDS, rootDomain);
-                return List.of();
+                throw new IOException(sourceName() + " timed out after " + HARD_TIMEOUT_SECONDS + "s for " + rootDomain);
             }
             if (process.exitValue() != 0 && stdout.isBlank()) {
-                log.warn("{} exited {} with no output for {}", sourceName(), process.exitValue(), rootDomain);
-                return List.of();
+                throw new IOException(sourceName() + " exited " + process.exitValue() + " with no output for " + rootDomain);
             }
             return parseOutput(stdout, rootDomain);
-        } catch (IOException e) {
-            // Binary missing/not executable in this image, or failed to start.
-            log.warn("{} unavailable ({}); continuing with other sources", sourceName(), e.getMessage());
-            return List.of();
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            log.warn("{} interrupted for {}", sourceName(), rootDomain);
-            return List.of();
+            throw new IOException(sourceName() + " interrupted for " + rootDomain, e);
         } finally {
             if (process != null && process.isAlive()) {
                 process.destroyForcibly();

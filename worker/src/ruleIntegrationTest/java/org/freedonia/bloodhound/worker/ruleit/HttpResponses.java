@@ -24,6 +24,7 @@ public final class HttpResponses {
 
     private static final byte[] REPORT_PDF = reportPdf();
     private static final byte[] ZIP_MAGIC = new byte[] {'P', 'K', 3, 4, 20, 0, 0, 0};
+    private static final String SPA_SHELL = "<!doctype html><html><div id=\"root\"></div></html>";
     private static final String ACTUATOR = "application/vnd.spring-boot.actuator.v3+json";
     private static final String LARAVEL_BASELINE =
             "<!DOCTYPE html><div class=\"whoops-container\"><h1>Whoops!</h1><p>probe-baseline</p></div>";
@@ -46,14 +47,36 @@ public final class HttpResponses {
         if (FixtureHosts.HEADERS_CSP.equals(host)) {
             return headersCsp(tls, method, path, request.query());
         }
+        if (FixtureHosts.HEADERS_REDIRECT.equals(host)) {
+            return headersRedirect(tls, method, path);
+        }
+        if (FixtureHosts.HEADERS_DOWN.equals(host)) {
+            if (!tls) {
+                return text(301, "text/plain", "see https\n", "Location", "https://" + host + "/");
+            }
+            return text(503, "text/html", "<html>maintenance</html>", "Retry-After", "60");
+        }
         if (FixtureHosts.EXPOSURE.equals(host)) {
             return exposure(method, path);
         }
         if (FixtureHosts.EXPOSURE_INDEX.equals(host)) {
             return exposureIndex(path);
         }
+        if (FixtureHosts.EXPOSURE_CATCHALL.equals(host)) {
+            return exposureCatchAll(path);
+        }
+        if (FixtureHosts.EXPOSURE_REDIRECT.equals(host)) {
+            return text(301, "text/plain", "moved\n", "Location", "https://" + FixtureHosts.EXPOSURE + path);
+        }
         if (FixtureHosts.DOCS.equals(host)) {
             return docs(path);
+        }
+        if (FixtureHosts.DOCS_REDIRECT.equals(host)) {
+            return text(301, "text/plain", "moved\n", "Location", "https://" + FixtureHosts.DOCS + path);
+        }
+        if (FixtureHosts.TECH_REDIRECT.equals(host)) {
+            return text(301, "text/plain", "moved\n", "Location", "https://" + FixtureHosts.HEADERS_MISSING + "/",
+                    "Server", "nginx/1.18.0");
         }
         if (host.startsWith("tls-")) {
             return tlsHost(host);
@@ -99,6 +122,24 @@ public final class HttpResponses {
             return new Response(200, "message/http", request.rawHead().getBytes(StandardCharsets.ISO_8859_1), headers);
         }
         return new Response(200, "text/html", "<html>missing</html>".getBytes(StandardCharsets.UTF_8), headers);
+    }
+
+    /**
+     * {@code /} hops to {@code /start} on the same host (setting a cookie on the way), which then
+     * sends the visitor to HEADERS_CSP. The destination's headers and its {@code __Host-session}
+     * cookie must not be attributed to this host; the {@code hop} cookie is this host's own.
+     */
+    private static Response headersRedirect(boolean tls, String method, String path) {
+        if (!tls) {
+            return text(301, "text/plain", "see https\n", "Location", "https://" + FixtureHosts.HEADERS_REDIRECT + "/");
+        }
+        if ("TRACE".equals(method)) {
+            return text(405, "text/plain", "method not allowed\n");
+        }
+        if (path.equals("/")) {
+            return text(301, "text/plain", "start\n", "Location", "/start", "Set-Cookie", "hop=1");
+        }
+        return text(302, "text/plain", "away\n", "Location", "https://" + FixtureHosts.HEADERS_CSP + "/");
     }
 
     private static Response headersCsp(boolean tls, String method, String path, String query) {
@@ -215,6 +256,32 @@ public final class HttpResponses {
             return text(200, "application/json", "{\"status\":\"UP\"}");
         }
         return text(404, "text/plain", "index-miss\n");
+    }
+
+    /**
+     * An SPA host: every path the router does not know - the nonexistent baseline path, the first
+     * candidate of every multi-path rule - gets the same 200 shell. The real exposures sit only at
+     * a LATER candidate path of each multi-path rule, where a first-200-wins search never looked.
+     */
+    private static Response exposureCatchAll(String path) {
+        return switch (path) {
+            case "/.env.production" -> text(200, "text/plain", "DB_PASSWORD=hunter2\n");
+            case "/v3/api-docs" -> text(200, "application/json", "{\"openapi\":\"3.0.1\"}");
+            case "/phpMyAdmin/" -> text(200, "text/html", "<html>phpMyAdmin<input name=\"pma_username\"></html>");
+            case "/images/" -> text(200, "text/html", "<title>Index of /images/</title>");
+            case "/www.tar.gz" -> bytes(200, "application/gzip", new byte[] {0x1f, (byte) 0x8b, 8, 0});
+            case "/dump.sql" -> text(200, "text/plain", "-- MySQL dump\nCREATE TABLE IF NOT EXISTS t(id int);\n");
+            case "/test.php" -> text(200, "text/html", "<html>phpinfo() PHP Version 8.2</html>");
+            case "/private.key" -> text(200, "text/plain", "-----BEGIN PRIVATE KEY-----\nMIIBdummy\n");
+            case "/h2-console/login.jsp" -> text(200, "text/html", "<html>H2 Console Driver Class</html>");
+            case "/telescope/requests" -> text(200, "text/html", "<div id=\"telescope\"></div>");
+            case "/appsettings.json" -> text(200, "application/json", "{\"ConnectionStrings\":{}}");
+            case "/adminer/" -> text(200, "text/html", "<input name=\"auth[driver]\">");
+            case "/server-status/" -> text(200, "text/html", "<h1>Apache Server Status for catchall</h1>");
+            case "/basic_status" ->
+                text(200, "text/plain", "Active connections: 1\nserver accepts handled requests\n 1 1 1\n");
+            default -> text(200, "text/html", SPA_SHELL);
+        };
     }
 
     private static Response docs(String path) {

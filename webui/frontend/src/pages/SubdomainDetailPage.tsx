@@ -54,7 +54,7 @@ async function fetchFindingsForHost(
   return res.json();
 }
 
-/** One subdomain's full fingerprint + the findings specifically attributed to it (affectedAsset = this hostname). */
+/** One subdomain's full fingerprint + the findings specifically attributed to it (affectedAsset = this hostname, or "hostname (label)" - the backend filter matches both). */
 export function SubdomainDetailPage() {
   const { id, hostname: encodedHostname } = useParams<{ id: string; hostname: string }>();
   const targetId = id!;

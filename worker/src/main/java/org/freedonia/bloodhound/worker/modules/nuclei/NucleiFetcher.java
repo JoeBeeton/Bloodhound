@@ -155,11 +155,18 @@ public class NucleiFetcher {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
-    /** Returns once response headers for the final hop have arrived; the body is never read. Throws if nothing answers. */
+    /**
+     * Returns once the host's own first response has arrived; the body is never read and no
+     * redirect is followed. Throws if nothing answers. Following redirects (it used to follow up
+     * to five, anywhere) made the destination's liveness stand in for the host's: a host that
+     * answers with a 301 to a dead or slow third-party site was judged unreachable and skipped,
+     * although it had just answered. Any HTTP response at all is what "reachable" means here.
+     */
     private void probeReachable(String url) throws IOException, InterruptedException {
-        SafeHttpGet.get(
+        SafeHttpGet.getFollowingOnly(
                         reachabilityClient, url, REACHABILITY_TIMEOUT, REACHABILITY_TOTAL_DEADLINE,
-                        ScanUserAgent.VALUE, HttpResponse.BodyHandlers.ofInputStream(), 5)
+                        ScanUserAgent.VALUE, HttpResponse.BodyHandlers.ofInputStream(), 0, next -> false)
+                .lastResponse()
                 .body()
                 .close();
     }

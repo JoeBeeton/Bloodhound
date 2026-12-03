@@ -243,17 +243,26 @@ public class BucketBruteForceModule implements ScanModule {
             return new CheckOutcome(check, false, null);
         }
         log.info("brute-forced bucket found publicly listable: {} ({}) for target {}", url, check.provider(), targetHostname);
-        RawFinding finding = new RawFinding(
+        RawFinding finding = publicBucketFinding(check.candidateName(), check.provider(), url);
+        return new CheckOutcome(check, true, finding);
+    }
+
+    /**
+     * The asset is {@code candidateName (PROVIDER)}: the same guessed name can be a different,
+     * independently public bucket on each provider, and with the bare name as the asset those
+     * shared one (rule, asset) key, so central-server kept only one of them.
+     */
+    static RawFinding publicBucketFinding(String candidateName, CloudBucketDecisionLogic.Provider provider, String url) {
+        return new RawFinding(
                 "EXPOSURE_CLOUD_BUCKET_BRUTEFORCE_DISCOVERED_PUBLIC",
                 Severity.CRITICAL,
                 Category.EXPOSURE,
                 "Publicly listable cloud storage bucket (discovered via brand-name guessing)",
-                "A cloud storage bucket named \"" + check.candidateName() + "\" on " + check.provider()
+                "A cloud storage bucket named \"" + candidateName + "\" on " + provider
                         + " - a name related to this organization's brand, not found via any of its own DNS "
                         + "records - allows anyone to list its full contents without authentication.",
-                check.candidateName(),
-                Map.of("provider", check.provider().name(), "checkUrl", url, "candidateName", check.candidateName()));
-        return new CheckOutcome(check, true, finding);
+                candidateName + " (" + provider.name() + ")",
+                Map.of("provider", provider.name(), "checkUrl", url, "candidateName", candidateName));
     }
 
     private record CappedResponse(int statusCode, String body) {}

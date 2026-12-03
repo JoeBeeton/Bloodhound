@@ -1,13 +1,16 @@
 package org.freedonia.bloodhound.worker.modules.exposure;
 
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.scanmodule.ModuleResult;
 import org.freedonia.bloodhound.common.scanmodule.ScanContext;
 import org.freedonia.bloodhound.common.scanmodule.ScanModule;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
 import org.freedonia.bloodhound.common.scanmodule.ScanTier;
+import org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules;
 import org.freedonia.bloodhound.worker.modules.common.PayloadSubdomains;
 import org.springframework.stereotype.Component;
 
@@ -52,17 +55,20 @@ public class ExposedPathModule implements ScanModule {
             throw new ScanModuleException(hostname + " is unreachable - exposure probes could not run");
         }
         List<RawFinding> findings = ExposedPathDecisionLogic.decide(hostname, fetched);
-        return new ModuleResult(
-                findings,
-                Map.of(
-                        "host",
-                        hostname,
-                        // +2, not +1: the baseline probe plus the homepage fetch EXPOSURE_JS_SOURCE_MAP
-                        // needs (its own variable number of .map probes isn't counted here, same
-                        // approximation this field already accepted for the Redis raw-socket probe).
-                        "probesRun",
-                        ExposedPathFetcher.CATALOG.size() + 2,
-                        "findingCount",
-                        findings.size()));
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("host", hostname);
+        // +2, not +1: the baseline probe plus the homepage fetch EXPOSURE_JS_SOURCE_MAP
+        // needs (its own variable number of .map probes isn't counted here, same
+        // approximation this field already accepted for the Redis raw-socket probe).
+        metadata.put("probesRun", ExposedPathFetcher.CATALOG.size() + 2);
+        metadata.put("findingCount", findings.size());
+        // Rules whose probes could not be judged this run (a candidate timed out, or the host
+        // redirects every path elsewhere) - central-server keeps their open findings instead of
+        // resolving them on a run that never really looked. See unevaluatedRules' javadoc.
+        Set<String> unevaluated = ExposedPathDecisionLogic.unevaluatedRules(fetched);
+        if (!unevaluated.isEmpty()) {
+            metadata.put(UnevaluatedRules.METADATA_KEY, List.copyOf(unevaluated));
+        }
+        return new ModuleResult(findings, metadata);
     }
 }

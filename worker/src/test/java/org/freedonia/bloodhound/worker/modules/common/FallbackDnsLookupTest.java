@@ -31,4 +31,22 @@ class FallbackDnsLookupTest {
         assertThat(FallbackDnsLookup.Answer.FAILED.answered()).isFalse();
         assertThat(FallbackDnsLookup.Answer.FAILED.isEmpty()).isTrue();
     }
+
+    /** NXDOMAIN and NODATA stay distinguishable, so a "missing" finding can say which one it saw. */
+    @Test
+    void lookupResults_mapOntoOutcomes() {
+        assertThat(FallbackDnsLookup.outcomeOf(Lookup.SUCCESSFUL)).isEqualTo(FallbackDnsLookup.Outcome.RECORDS);
+        assertThat(FallbackDnsLookup.outcomeOf(Lookup.HOST_NOT_FOUND)).isEqualTo(FallbackDnsLookup.Outcome.NXDOMAIN);
+        assertThat(FallbackDnsLookup.outcomeOf(Lookup.TYPE_NOT_FOUND)).isEqualTo(FallbackDnsLookup.Outcome.NODATA);
+        assertThat(FallbackDnsLookup.outcomeOf(Lookup.UNRECOVERABLE)).isEqualTo(FallbackDnsLookup.Outcome.FAILED);
+        assertThat(FallbackDnsLookup.outcomeOf(Lookup.TRY_AGAIN)).isEqualTo(FallbackDnsLookup.Outcome.FAILED);
+    }
+
+    @Test
+    void negativeAnswers_areAnsweredButEmpty() {
+        assertThat(FallbackDnsLookup.Answer.nxdomain(FallbackDnsLookup.RESOLVER_PUBLIC).answered()).isTrue();
+        assertThat(FallbackDnsLookup.Answer.nodata(FallbackDnsLookup.RESOLVER_SYSTEM).isEmpty()).isTrue();
+        assertThat(FallbackDnsLookup.Answer.records(java.util.List.of(), "x").outcome())
+                .isEqualTo(FallbackDnsLookup.Outcome.NODATA);
+    }
 }

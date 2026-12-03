@@ -15,14 +15,21 @@ class BucketNameGeneratorTest {
     }
 
     @Test
-    void multiPartTld_usesLastDotSplitStemWithKnownLimitation() {
-        // Documented shared limitation with PermutationGenerator/WhoisFetcher.tldOf(): the
-        // simple last-dot split isn't public-suffix-list-aware, so "example.co.uk" yields the
-        // sanitized stem "example-co", not "example". Locking in the actual (imperfect) behavior.
+    void multiPartTld_stemIsTheRegistrableLabel() {
+        // PSL split: "example.co.uk" is the label "example" under the suffix "co.uk". The old
+        // last-dot split produced the stem "example-co".
         List<String> candidates = BucketNameGenerator.generate("example.co.uk");
 
-        assertThat(candidates).contains("example-co", "example-co-backup");
-        assertThat(candidates).noneMatch(c -> c.equals("example") || c.equals("example-backup"));
+        assertThat(candidates).contains("example", "example-backup");
+        assertThat(candidates).noneMatch(c -> c.equals("example-co") || c.startsWith("example-co-"));
+    }
+
+    @Test
+    void subdomainTarget_stemIsTheBrandLabelNotTheServiceName() {
+        List<String> candidates = BucketNameGenerator.generate("app.example.com");
+
+        assertThat(candidates).contains("example", "example-backup");
+        assertThat(candidates).noneMatch(c -> c.startsWith("app-example"));
     }
 
     @Test
@@ -130,11 +137,10 @@ class BucketNameGeneratorTest {
 
     @Test
     void generateAzureAccountCandidates_strippedOfHyphens_unlikeGenerate() {
-        // "example-co" (the regular generate() stem for example.co.uk) is invalid as an Azure storage
-        // account name - hyphens aren't allowed at all, unlike S3 bucket names.
-        List<String> candidates = BucketNameGenerator.generateAzureAccountCandidates("example.co.uk");
+        // Hyphens aren't allowed at all in an Azure storage account name, unlike S3 bucket names.
+        List<String> candidates = BucketNameGenerator.generateAzureAccountCandidates("my-brand.co.uk");
 
-        assertThat(candidates).contains("exampleco");
+        assertThat(candidates).contains("mybrand");
         assertThat(candidates).allSatisfy(c -> assertThat(c).matches("[a-z0-9]+"));
     }
 

@@ -6,6 +6,9 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
+import java.util.TreeSet;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
@@ -46,6 +49,256 @@ public final class ExposedPathDecisionLogic {
     private ExposedPathDecisionLogic() {}
 
     /**
+     * How one catalog rule recognises the thing it is looking for in a single response. A
+     * response only counts when it is a 200 and the predicate holds; {@code soft404Guarded} rules
+     * (every default-port probe) additionally never match a body identical to the baseline
+     * soft-404 body, and {@code readsBody} is false only for the heapdump probe, whose body is
+     * never downloaded.
+     */
+    private record Signature(boolean readsBody, boolean soft404Guarded, Predicate<ProbeResponse> positive) {}
+
+    /** A default-port probe judged on its body alone. */
+    private static Signature body(Predicate<String> positive) {
+        return new Signature(true, true, r -> positive.test(r.body()));
+    }
+
+    /** A default-port probe whose signature also needs the response's headers (content type). */
+    private static Signature response(Predicate<ProbeResponse> positive) {
+        return new Signature(true, true, positive);
+    }
+
+    /**
+     * Alt-port probes: different port/protocol than the baseline probe, so no soft-404-dupe guard
+     * applies - the content signature (a specific JSON shape) is the sole, sufficient guard here.
+     */
+    private static Signature altPortBody(Predicate<String> positive) {
+        return new Signature(true, false, r -> positive.test(r.body()));
+    }
+
+    /**
+     * The one place each catalog rule's positive signature lives. decide() fires a rule from it,
+     * and the fetcher stops walking a rule's candidate paths at the first response it accepts
+     * (see {@link #firstPositive}) - so a candidate that answers 200 with something else (an SPA
+     * catch-all, a soft-404 page, an ordinary page that happens to live at /backup/) no longer
+     * hides a real exposure at a later candidate path. Keeping a single table is what stops the
+     * path-selection predicate and the firing predicate drifting apart.
+     */
+    private static final Map<String, Signature> SIGNATURES = Map.ofEntries(
+            // Body is never downloaded for this probe (see ExposedPathFetcher) - content-type is the
+            // sole, deliberately strict signal, avoiding both a soft-404 false-positive and ever
+            // pulling a multi-gigabyte heap dump into memory just to look at it.
+            Map.entry("EXPOSURE_ACTUATOR_HEAPDUMP", new Signature(false, false, r -> r.contentType() != null
+                    && r.contentType().toLowerCase(Locale.ROOT).contains("octet-stream"))),
+            Map.entry("EXPOSURE_ACTUATOR_ENV", body(b -> b.contains("\"propertySources\""))),
+            Map.entry("EXPOSURE_ACTUATOR_BEANS", body(b -> b.contains("\"beans\""))),
+            Map.entry("EXPOSURE_ACTUATOR_MAPPINGS",
+                    body(b -> b.contains("\"contexts\"") || b.contains("\"dispatcherServlets\""))),
+            Map.entry("EXPOSURE_ACTUATOR_CONFIGPROPS", body(b -> b.contains("\"contexts\"") || b.contains("\"beans\""))),
+            Map.entry("EXPOSURE_ACTUATOR_THREADDUMP", body(b -> b.contains("\"threadName\""))),
+            Map.entry("EXPOSURE_ACTUATOR_LOGGERS", body(b -> b.contains("\"loggers\""))),
+            Map.entry("EXPOSURE_ACTUATOR_INDEX", body(b -> b.contains("\"_links\""))),
+            Map.entry("EXPOSURE_ACTUATOR_HEALTH",
+                    response(r -> isActuatorContentType(r) || looksLikeActuatorHealthBody(r.body()))),
+            Map.entry("EXPOSURE_ACTUATOR_INFO", response(ExposedPathDecisionLogic::isActuatorContentType)),
+            Map.entry("EXPOSURE_GIT_CONFIG", body(b -> b.contains("[core]") && b.contains("repositoryformatversion"))),
+            // Pre-1.7 SVN's entries file: the format-version line is a bare integer, followed by a
+            // "dir" marker on its own line - distinctive enough to avoid matching an arbitrary
+            // numbers-containing text file.
+            Map.entry("EXPOSURE_SVN_ENTRIES", body(b -> b.trim().matches("(?s)^[0-9]+\\n.*") && b.contains("\ndir\n"))),
+            Map.entry("EXPOSURE_ENV_FILE", body(ExposedPathDecisionLogic::looksLikeEnvFile)),
+            Map.entry("EXPOSURE_AWS_CREDENTIALS", body(b -> b.contains("aws_access_key_id"))),
+            Map.entry("EXPOSURE_SWAGGER_UI", body(b -> b.contains("\"swagger\"") || b.contains("\"openapi\""))),
+            Map.entry("EXPOSURE_GRAPHQL_INTROSPECTION", body(b -> b.contains("__schema"))),
+            // A bare "phpMyAdmin" body substring is not a safe signature on its own: large
+            // multi-tenant platforms (e.g. GitHub, where /phpmyadmin resolves to the real
+            // phpMyAdmin project's org page) can 200 with that literal text present for
+            // reasons unrelated to an actual exposed console - found as a real false
+            // positive during Milestone 9's live verification against github.com. Require
+            // the login form's distinctive field name too, per the original spec's intent
+            // ("phpMyAdmin" text AND a recognizable login-form marker).
+            Map.entry("EXPOSURE_PHPMYADMIN", body(b -> b.contains("phpMyAdmin") && b.contains("pma_username"))),
+            Map.entry("EXPOSURE_JENKINS_SCRIPT", body(b -> b.contains("Groovy script") || b.contains("Script Console"))),
+            Map.entry("EXPOSURE_KIBANA_UNAUTH", body(b -> b.contains("kbn-injected-metadata"))),
+            Map.entry("EXPOSURE_SECURITY_TXT_PRESENT", body(b -> b.contains("Contact:"))),
+            Map.entry("EXPOSURE_DS_STORE", body(ExposedPathDecisionLogic::looksLikeDsStore)),
+            Map.entry("EXPOSURE_DIRECTORY_LISTING", body(ExposedPathDecisionLogic::looksLikeDirectoryListing)),
+            Map.entry("EXPOSURE_BACKUP_ARCHIVE", response(r -> looksLikeArchive(r.body(), r))),
+            Map.entry("EXPOSURE_SQL_DUMP_FILE", body(ExposedPathDecisionLogic::looksLikeSqlDump)),
+            Map.entry("EXPOSURE_PHP_INFO", body(b -> b.contains("phpinfo()") && b.contains("PHP Version"))),
+            Map.entry("EXPOSURE_SSH_PRIVATE_KEY", body(ExposedPathDecisionLogic::looksLikePrivateKey)),
+            Map.entry("EXPOSURE_PROMETHEUS_METRICS", body(b -> b.contains("# HELP ") && b.contains("# TYPE "))),
+            Map.entry("EXPOSURE_SPRING_BOOT_H2_CONSOLE", body(b -> b.contains("H2 Console") && b.contains("Driver Class"))),
+            Map.entry("EXPOSURE_LARAVEL_TELESCOPE", body(b -> b.contains("id=\"telescope\""))),
+            Map.entry("EXPOSURE_ASPNET_TRACE_AXD",
+                    body(b -> b.contains("Application Trace") && b.contains("Requests to the Application"))),
+            Map.entry("EXPOSURE_ASPNET_ELMAH", body(b -> b.contains("Error Log for"))),
+            // Covers both web.config's XML <connectionStrings> element and appsettings.json's JSON
+            // "ConnectionStrings" key - whichever of the two candidate paths actually answered - since
+            // a connection string is the real secret-disclosure signal either format would carry.
+            Map.entry("EXPOSURE_DOTNET_CONFIG_FILE",
+                    body(b -> b.contains("connectionStrings") || b.contains("ConnectionStrings"))),
+            Map.entry("EXPOSURE_ADMINER", body(b -> b.contains("name=\"auth[driver]\""))),
+            // WordPress's own exact, stable fault message for a GET (rather than the POST its XML-RPC
+            // handler actually expects) - unambiguous and requires no POST body to trigger.
+            Map.entry("EXPOSURE_WORDPRESS_XMLRPC", body(b -> b.contains("XML-RPC server accepts POST requests only."))),
+            // A real user listing is a JSON ARRAY of objects each carrying "slug" (often the real
+            // login username) and "name" - a hardened install instead returns a JSON OBJECT error
+            // like {"code":"rest_user_cannot_view",...}, which this trim().startsWith("[") check
+            // naturally excludes without needing a full JSON parse.
+            Map.entry("EXPOSURE_WORDPRESS_USER_ENUMERATION",
+                    body(b -> b.trim().startsWith("[") && b.contains("\"slug\"") && b.contains("\"name\""))),
+            Map.entry("EXPOSURE_DOCKER_API", altPortBody(b -> b.contains("\"ApiVersion\""))),
+            // Same real Docker API response shape as EXPOSURE_DOCKER_API above, just reached over the
+            // TLS-secured port instead - a real, documented misconfiguration (--tls without
+            // --tlsverify, or a server cert issued with no client-CA check) leaves this just as open.
+            Map.entry("EXPOSURE_DOCKER_API_TLS", altPortBody(b -> b.contains("\"ApiVersion\""))),
+            Map.entry("EXPOSURE_ELASTICSEARCH_UNAUTH",
+                    altPortBody(b -> b.contains("\"cluster_name\"") || b.contains("you_know_for_search"))),
+            Map.entry("EXPOSURE_CONSUL_UNAUTH", altPortBody(b -> b.trim().matches("(?s)\"[0-9.]+:[0-9]+\""))),
+            // The real /api/v1/status/config response wraps the full scrape configuration YAML in a
+            // "status":"success" envelope; a hardened install (e.g. an auth-requiring reverse proxy
+            // in front) would instead return an auth challenge or error page, never this shape.
+            Map.entry("EXPOSURE_PROMETHEUS_SERVER_UNAUTH",
+                    altPortBody(b -> b.contains("\"status\":\"success\"") && b.contains("scrape_configs"))),
+            // Solr's /admin/info/system response, when reachable, nests both a "solr_home" path and
+            // a "lucene" object - a combination specific to a real Solr admin API response, not a
+            // generic JSON error page. A hardened install (behind an auth-requiring reverse proxy)
+            // returns a 401/403 challenge instead.
+            Map.entry("EXPOSURE_SOLR_ADMIN_UNAUTH", altPortBody(b -> b.contains("\"solr_home\"") && b.contains("\"lucene\""))),
+            // A real unauthenticated _all_dbs response is a JSON ARRAY containing the literal
+            // "_users" system database name - present on every CouchDB install, modern or old. A
+            // hardened (post-2.0, admin-user-configured) instance instead returns a JSON OBJECT error
+            // ({"error":"unauthorized",...}), which the array-vs-object distinction naturally excludes.
+            Map.entry("EXPOSURE_COUCHDB_ADMIN_PARTY", altPortBody(b -> b.trim().startsWith("[") && b.contains("_users"))),
+            // A real unauthenticated Jupyter instance's /api/status is plain JSON carrying both of
+            // these keys; a token/password-protected install answers 403 instead (which the
+            // status==200 gate already excludes regardless of body shape).
+            Map.entry("EXPOSURE_JUPYTER_UNAUTH", altPortBody(b -> b.contains("\"started\"") && b.contains("\"kernels\""))),
+            // Same false-positive guard EXPOSURE_PHPMYADMIN already established: require the
+            // distinctive page title AND a login-form-specific marker together, not just a stray
+            // mention of "pgAdmin" in unrelated page text. pgAdmin's login form uses an email field
+            // (not a plain username field like phpMyAdmin/Adminer), a distinctive quirk of its own.
+            Map.entry("EXPOSURE_PGADMIN", altPortBody(b -> b.contains("pgAdmin 4") && b.contains("name=\"email\""))),
+            // A real, readable Airflow DAG list is a JSON object with a "dags" array; an
+            // authentication-requiring instance answers 401/403 instead.
+            Map.entry("EXPOSURE_AIRFLOW_UNAUTH", altPortBody(b -> b.contains("\"dags\""))),
+            // MLflow has no authentication mechanism at all - reachability of its own tracking-server
+            // API, confirmed by a real "experiments" response shape, is itself the finding.
+            Map.entry("EXPOSURE_MLFLOW_UNAUTH", altPortBody(b -> b.contains("\"experiments\""))),
+            // etcd's gRPC-gateway response envelope always nests a "header" object whose
+            // "cluster_id" field is rendered as a JSON STRING (etcd's own int64-as-string encoding
+            // quirk, e.g. "cluster_id":"14841639068965178418") - a combination specific enough to
+            // confirm a genuine, successfully-executed KV query rather than merely "port 2379
+            // answers something" (an auth-rejecting response would instead carry a gRPC error code,
+            // not this envelope shape).
+            Map.entry("EXPOSURE_ETCD_UNAUTH", altPortBody(b -> b.contains("\"header\"") && b.contains("\"cluster_id\""))),
+            // Grafana/Mongo Express/Traefik's own conventional default ports - not independently
+            // live-verified against a real running instance the way some other checks in this file
+            // were (see ProductSlugMapper's own analogous caveat for an example of this codebase's
+            // convention for flagging that), worth confirming for real if these ever look
+            // suspiciously silent in production.
+            Map.entry("EXPOSURE_GRAFANA_UNAUTH", altPortBody(b -> b.contains("\"database\"") && b.contains("\"version\""))),
+            Map.entry("EXPOSURE_MONGO_EXPRESS_UNAUTH", altPortBody(b -> b.contains("Mongo Express"))),
+            Map.entry("EXPOSURE_TRAEFIK_DASHBOARD_UNAUTH",
+                    altPortBody(b -> b.contains("\"backends\"") && b.contains("\"frontends\""))),
+            // Jenkins's own distinctive script-console page copy, present only when the page actually
+            // rendered rather than redirecting to a login form - this is unauthenticated Groovy
+            // scripting, i.e. direct remote code execution on the Jenkins host.
+            Map.entry("EXPOSURE_JENKINS_SCRIPT_CONSOLE_UNAUTH",
+                    altPortBody(b -> b.contains("Type in an arbitrary Groovy script") && b.contains("name=\"script\""))),
+            // A real Kubernetes API response to GET /api/v1/namespaces, when permitted, is
+            // "kind":"NamespaceList" - a response denied for lack of auth is instead
+            // "kind":"Status"/"reason":"Forbidden". Matching specifically on NamespaceList means this
+            // only fires on confirmed anonymous read access to real cluster data, not merely "port
+            // 6443 answers something" (which a properly-secured, mTLS-only API server would also do).
+            Map.entry("EXPOSURE_KUBERNETES_API_UNAUTH", altPortBody(b -> b.contains("\"NamespaceList\""))),
+            // Same NamespaceList fingerprint, same reasoning, different port/transport: `kubectl
+            // proxy`'s own default port (8001, plain HTTP) rather than the apiserver's own TLS port.
+            Map.entry("EXPOSURE_KUBECTL_PROXY_UNAUTH", altPortBody(b -> b.contains("\"NamespaceList\""))),
+            // Apache mod_status's own distinctive page heading - a classic, well-known information
+            // disclosure endpoint (Nikto's default checklist includes it) that discloses current
+            // requests in flight, including client IPs and the URLs/query strings being processed -
+            // routinely left enabled and world-reachable by default on a stock Apache install.
+            Map.entry("EXPOSURE_APACHE_SERVER_STATUS", body(b -> b.contains("Apache Server Status for"))),
+            // nginx's own stub_status module - a direct parallel to Apache mod_status, same classic
+            // scanner checklist item, same "routinely left enabled by default" exposure. Discloses
+            // less per-request detail than mod_status (no client IPs/URLs, just aggregate connection
+            // and request counts), but still confirms internal infrastructure load/capacity, useful
+            // DoS-targeting recon. "server accepts handled requests" is the module's own fixed,
+            // unchanging label line - distinctive and stable across nginx versions.
+            Map.entry("EXPOSURE_NGINX_STUB_STATUS",
+                    body(b -> b.contains("Active connections:") && b.contains("server accepts handled requests"))));
+
+    /** Whether {@code response} is a positive for catalog rule {@code ruleId} - see {@link #SIGNATURES}. */
+    static boolean isPositive(String ruleId, ProbeResponse response, String baselineBody) {
+        Signature signature = SIGNATURES.get(ruleId);
+        if (signature == null) {
+            throw new IllegalArgumentException("No signature for catalog rule " + ruleId);
+        }
+        if (response == null || response.status() != 200) {
+            return false;
+        }
+        if (signature.readsBody() && response.body() == null) {
+            return false;
+        }
+        if (signature.soft404Guarded() && Objects.equals(response.body(), baselineBody)) {
+            return false; // soft-404: identical to what a nonexistent path returns
+        }
+        return signature.positive().test(response);
+    }
+
+    /** True when {@link #SIGNATURES} knows this rule - lets a test pin every catalog entry to one. */
+    static boolean hasSignature(String ruleId) {
+        return SIGNATURES.containsKey(ruleId);
+    }
+
+    /**
+     * The outcome of walking one rule's candidate paths.
+     *
+     * @param response the first candidate response that matched the rule's signature; when none
+     *     did, the last reachable response (or {@link ProbeResponse#unreachable()} if every
+     *     candidate failed) - never a finding, kept only so the result still says what the host
+     *     answered
+     * @param positive whether {@code response} matched
+     * @param transportFailures candidates that got no HTTP response at all (connect/TLS failure,
+     *     timeout, reset) - distinct from a candidate that answered 404
+     * @param requests how many candidates were actually requested
+     */
+    record CandidateSearch(ProbeResponse response, boolean positive, int transportFailures, int requests) {}
+
+    /**
+     * Requests a rule's candidate paths in order and stops at the first one whose response matches
+     * the rule's signature - not merely the first 200. A 200 that isn't the thing being looked for
+     * (an SPA serving index.html for every path, a soft-404 page, a normal page at /backup/) has
+     * to let the next candidate be tried, or a real exposure at a later path is never requested.
+     *
+     * <p>Request budget: on a host that answers 200 to everything this requests every candidate,
+     * where the old first-200 rule requested one per rule - but that is exactly what every host
+     * that 404s the candidates already costs, so the worst case is unchanged. Only the one kept
+     * response per rule is held, so memory stays at one capped body per rule as before.
+     */
+    static CandidateSearch firstPositive(
+            String ruleId, List<String> paths, String baselineBody, Function<String, ProbeResponse> probe) {
+        ProbeResponse lastReachable = null;
+        int failures = 0;
+        int requests = 0;
+        for (String path : paths) {
+            ProbeResponse response = probe.apply(path);
+            requests++;
+            if (isPositive(ruleId, response, baselineBody)) {
+                return new CandidateSearch(response, true, failures, requests);
+            }
+            if (response == null || !response.isReachable()) {
+                failures++;
+            } else {
+                lastReachable = response;
+            }
+        }
+        return new CandidateSearch(
+                lastReachable != null ? lastReachable : ProbeResponse.unreachable(), false, failures, requests);
+    }
+
+    /**
      * The baseline probe (a definitely-nonexistent random path) uses the exact
      * same connection logic as every other probe in the catalog - if it
      * couldn't even connect, the host is unreachable and none of the other
@@ -59,6 +312,99 @@ public final class ExposedPathDecisionLogic {
         return !result.baseline().isReachable();
     }
 
+    /**
+     * Rules reported from another catalog rule's response: if that response could not be judged,
+     * neither could they.
+     */
+    private static final Map<String, List<String>> DERIVED_RULES = Map.of(
+            "EXPOSURE_ACTUATOR_HEALTH", List.of("EXPOSURE_ACTUATOR_HEALTH_DETAILS"),
+            "EXPOSURE_SECURITY_TXT_PRESENT", List.of("EXPOSURE_SECURITY_TXT_EXPIRED"),
+            "EXPOSURE_GIT_CONFIG", List.of("EXPOSURE_LIVE_SECRET_DETECTED"),
+            "EXPOSURE_ENV_FILE", List.of("EXPOSURE_LIVE_SECRET_DETECTED"),
+            "EXPOSURE_AWS_CREDENTIALS", List.of("EXPOSURE_LIVE_SECRET_DETECTED"),
+            "EXPOSURE_DOTNET_CONFIG_FILE", List.of("EXPOSURE_LIVE_SECRET_DETECTED"));
+
+    /**
+     * Rules this run cannot honestly call clean on this host, for
+     * {@code UnevaluatedRules.METADATA_KEY}: their open findings must not be resolved just because
+     * this run did not re-report them. EXPOSURE_CHECKS jobs carry one host each and central-server
+     * reconciles them scoped to that host, so the rule-wide key is already host-scoped.
+     *
+     * <p>Two causes. First, {@link ExposedPathFetchResult#inconclusiveRules()}: no candidate
+     * matched and at least one default-port candidate got no HTTP response at all, or the probe
+     * never finished. The baseline already proved the host answers on that port, so a missing
+     * response there is a timeout, a reset or a WAF drop - not "the file is gone" - and resolving
+     * on it makes a real finding flap closed and reopen with a fresh first-seen date.
+     *
+     * <p>Second, the baseline itself was redirected to a different origin (apex to www, or the
+     * plain-HTTP fallback being sent back to an HTTPS side we could not open). This module does
+     * not follow redirects, so every default-port candidate on such a host typically answers the
+     * same redirect and nothing on it was actually looked at; the default-port rules (and the
+     * baseline-derived Laravel debug check and the homepage-derived script checks) are reported
+     * unevaluated rather than clean. Alt-port
+     * probes are separate services on separate ports and stay evaluated. The trade-off is
+     * deliberate: on a host that redirects everything for good, an earlier finding stays open
+     * rather than resolving, which is the safe direction. A same-origin redirect (everything to
+     * /login) is the host answering for itself and counts as evaluated.
+     */
+    public static Set<String> unevaluatedRules(ExposedPathFetchResult result) {
+        Set<String> rules = new TreeSet<>();
+        if (redirectsOffOrigin(result.baseline())) {
+            for (ExposureProbeSpec spec : ExposedPathFetcher.CATALOG) {
+                if (spec.altPort() == null) {
+                    addWithDerived(rules, spec.ruleId());
+                }
+            }
+            rules.add("EXPOSURE_ACTUATOR_INDEX");
+            rules.add("EXPOSURE_LARAVEL_DEBUG_MODE");
+            // The homepage fetch that discovers script URLs gets the same redirect, so no script
+            // (and no .map) was looked at either.
+            rules.add("EXPOSURE_JS_SOURCE_MAP");
+        }
+        for (String ruleId : result.inconclusiveRules()) {
+            addWithDerived(rules, ruleId);
+        }
+        return rules;
+    }
+
+    private static void addWithDerived(Set<String> rules, String ruleId) {
+        rules.add(ruleId);
+        rules.addAll(DERIVED_RULES.getOrDefault(ruleId, List.of()));
+    }
+
+    /** A 3xx whose Location resolves to a different scheme, host or port than the request. */
+    static boolean redirectsOffOrigin(ProbeResponse response) {
+        if (response == null
+                || response.status() < 300
+                || response.status() > 399
+                || response.location() == null
+                || response.url() == null) {
+            return false;
+        }
+        try {
+            URI from = URI.create(response.url());
+            URI to = from.resolve(response.location().trim());
+            return !sameOrigin(from, to);
+        } catch (IllegalArgumentException malformed) {
+            return false; // an unparseable Location says nothing about where the host sends visitors
+        }
+    }
+
+    private static boolean sameOrigin(URI a, URI b) {
+        return a.getScheme() != null
+                && a.getScheme().equalsIgnoreCase(b.getScheme())
+                && a.getHost() != null
+                && a.getHost().equalsIgnoreCase(b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
     public static List<RawFinding> decide(String hostname, ExposedPathFetchResult result) {
         List<RawFinding> findings = new ArrayList<>();
         Map<String, ProbeResponse> r = result.responses();
@@ -66,34 +412,12 @@ public final class ExposedPathDecisionLogic {
 
         boolean anyActuatorSubpathFired = false;
         for (String ruleId : ACTUATOR_SUBPATH_RULES) {
-            if ("EXPOSURE_ACTUATOR_HEAPDUMP".equals(ruleId)) {
-                if (isHeapdumpPositive(r.get(ruleId))) {
-                    findings.add(finding(ruleId, hostname, r.get(ruleId)));
-                    anyActuatorSubpathFired = true;
-                }
-                continue;
-            }
-            String marker = switch (ruleId) {
-                case "EXPOSURE_ACTUATOR_ENV" -> "\"propertySources\"";
-                case "EXPOSURE_ACTUATOR_BEANS" -> "\"beans\"";
-                case "EXPOSURE_ACTUATOR_MAPPINGS" -> null; // handled below, two possible markers
-                case "EXPOSURE_ACTUATOR_CONFIGPROPS" -> null; // handled below, two possible markers
-                case "EXPOSURE_ACTUATOR_THREADDUMP" -> "\"threadName\"";
-                case "EXPOSURE_ACTUATOR_LOGGERS" -> "\"loggers\"";
-                default -> null;
-            };
-            Predicate<String> positive = switch (ruleId) {
-                case "EXPOSURE_ACTUATOR_MAPPINGS" -> b -> b.contains("\"contexts\"") || b.contains("\"dispatcherServlets\"");
-                case "EXPOSURE_ACTUATOR_CONFIGPROPS" -> b -> b.contains("\"contexts\"") || b.contains("\"beans\"");
-                default -> b -> marker != null && b.contains(marker);
-            };
-            if (matches(r.get(ruleId), baselineBody, positive)) {
-                findings.add(finding(ruleId, hostname, r.get(ruleId)));
+            if (addIfPositive(findings, hostname, r, ruleId, baselineBody)) {
                 anyActuatorSubpathFired = true;
             }
         }
-        if (!anyActuatorSubpathFired && matches(r.get("EXPOSURE_ACTUATOR_INDEX"), baselineBody, b -> b.contains("\"_links\""))) {
-            findings.add(finding("EXPOSURE_ACTUATOR_INDEX", hostname, r.get("EXPOSURE_ACTUATOR_INDEX")));
+        if (!anyActuatorSubpathFired) {
+            addIfPositive(findings, hostname, r, "EXPOSURE_ACTUATOR_INDEX", baselineBody);
         }
 
         // Deliberately NOT gated by anyActuatorSubpathFired like the bare index above: health/info being
@@ -112,92 +436,56 @@ public final class ExposedPathDecisionLogic {
         // genuine information-disclosure step up from "the endpoint exists", so it's reported as its own,
         // more severe rule rather than folded into the bare-status case.
         ProbeResponse healthResponse = r.get("EXPOSURE_ACTUATOR_HEALTH");
-        if (matches(healthResponse, baselineBody,
-                b -> isActuatorContentType(healthResponse) || looksLikeActuatorHealthBody(b))) {
+        if (isPositive("EXPOSURE_ACTUATOR_HEALTH", healthResponse, baselineBody)) {
             String healthRuleId = healthResponse.body().contains("\"components\"")
                     ? "EXPOSURE_ACTUATOR_HEALTH_DETAILS"
                     : "EXPOSURE_ACTUATOR_HEALTH";
             findings.add(finding(healthRuleId, hostname, healthResponse));
         }
-        addIfMatches(findings, hostname, r, "EXPOSURE_ACTUATOR_INFO", baselineBody,
-                b -> isActuatorContentType(r.get("EXPOSURE_ACTUATOR_INFO")));
+        addIfPositive(findings, hostname, r, "EXPOSURE_ACTUATOR_INFO", baselineBody);
 
-        if (addIfMatches(findings, hostname, r, "EXPOSURE_GIT_CONFIG", baselineBody,
-                b -> b.contains("[core]") && b.contains("repositoryformatversion"))) {
+        if (addIfPositive(findings, hostname, r, "EXPOSURE_GIT_CONFIG", baselineBody)) {
             addSecretScanFinding(findings, hostname, r.get("EXPOSURE_GIT_CONFIG"), ".git/config");
         }
-        // Pre-1.7 SVN's entries file: the format-version line is a bare integer, followed by a
-        // "dir" marker on its own line - distinctive enough to avoid matching an arbitrary
-        // numbers-containing text file.
-        addIfMatches(findings, hostname, r, "EXPOSURE_SVN_ENTRIES", baselineBody,
-                b -> b.trim().matches("(?s)^[0-9]+\\n.*") && b.contains("\ndir\n"));
-        if (addIfMatches(findings, hostname, r, "EXPOSURE_ENV_FILE", baselineBody, ExposedPathDecisionLogic::looksLikeEnvFile)) {
+        addIfPositive(findings, hostname, r, "EXPOSURE_SVN_ENTRIES", baselineBody);
+        if (addIfPositive(findings, hostname, r, "EXPOSURE_ENV_FILE", baselineBody)) {
             addSecretScanFinding(findings, hostname, r.get("EXPOSURE_ENV_FILE"), ".env");
         }
-        if (addIfMatches(findings, hostname, r, "EXPOSURE_AWS_CREDENTIALS", baselineBody, b -> b.contains("aws_access_key_id"))) {
+        if (addIfPositive(findings, hostname, r, "EXPOSURE_AWS_CREDENTIALS", baselineBody)) {
             addSecretScanFinding(findings, hostname, r.get("EXPOSURE_AWS_CREDENTIALS"), ".aws/credentials");
         }
-        addIfMatches(findings, hostname, r, "EXPOSURE_SWAGGER_UI", baselineBody,
-                b -> b.contains("\"swagger\"") || b.contains("\"openapi\""));
-        addIfMatches(findings, hostname, r, "EXPOSURE_GRAPHQL_INTROSPECTION", baselineBody, b -> b.contains("__schema"));
-        // A bare "phpMyAdmin" body substring is not a safe signature on its own: large
-        // multi-tenant platforms (e.g. GitHub, where /phpmyadmin resolves to the real
-        // phpMyAdmin project's org page) can 200 with that literal text present for
-        // reasons unrelated to an actual exposed console - found as a real false
-        // positive during Milestone 9's live verification against github.com. Require
-        // the login form's distinctive field name too, per the original spec's intent
-        // ("phpMyAdmin" text AND a recognizable login-form marker).
-        addIfMatches(findings, hostname, r, "EXPOSURE_PHPMYADMIN", baselineBody,
-                b -> b.contains("phpMyAdmin") && b.contains("pma_username"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_JENKINS_SCRIPT", baselineBody,
-                b -> b.contains("Groovy script") || b.contains("Script Console"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_KIBANA_UNAUTH", baselineBody, b -> b.contains("kbn-injected-metadata"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_SECURITY_TXT_PRESENT", baselineBody, b -> b.contains("Contact:"));
-        // Same already-fetched response the presence check above just used, no second probe -
+        addIfPositive(findings, hostname, r, "EXPOSURE_SWAGGER_UI", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_GRAPHQL_INTROSPECTION", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_PHPMYADMIN", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_JENKINS_SCRIPT", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_KIBANA_UNAUTH", baselineBody);
+        // Same already-fetched response the presence check just used, no second probe -
         // security.txt's own spec (RFC 9116) requires an Expires: field; a policy past that date
         // is a stale/possibly-abandoned disclosure channel rather than a currently-maintained one.
-        ProbeResponse securityTxtResponse = r.get("EXPOSURE_SECURITY_TXT_PRESENT");
-        if (matches(securityTxtResponse, baselineBody, b -> b.contains("Contact:"))) {
-            java.time.Instant expires = parseSecurityTxtExpires(securityTxtResponse.body());
+        if (addIfPositive(findings, hostname, r, "EXPOSURE_SECURITY_TXT_PRESENT", baselineBody)) {
+            java.time.Instant expires = parseSecurityTxtExpires(r.get("EXPOSURE_SECURITY_TXT_PRESENT").body());
             if (expires != null && expires.isBefore(java.time.Instant.now())) {
                 findings.add(finding(
                         "EXPOSURE_SECURITY_TXT_EXPIRED", hostname, Map.of("expires", expires.toString())));
             }
         }
-        addIfMatches(findings, hostname, r, "EXPOSURE_DS_STORE", baselineBody, ExposedPathDecisionLogic::looksLikeDsStore);
-        addIfMatches(findings, hostname, r, "EXPOSURE_DIRECTORY_LISTING", baselineBody, ExposedPathDecisionLogic::looksLikeDirectoryListing);
-        addIfMatches(findings, hostname, r, "EXPOSURE_BACKUP_ARCHIVE", baselineBody,
-                b -> looksLikeArchive(b, r.get("EXPOSURE_BACKUP_ARCHIVE")));
-        addIfMatches(findings, hostname, r, "EXPOSURE_SQL_DUMP_FILE", baselineBody, ExposedPathDecisionLogic::looksLikeSqlDump);
-        addIfMatches(findings, hostname, r, "EXPOSURE_PHP_INFO", baselineBody,
-                b -> b.contains("phpinfo()") && b.contains("PHP Version"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_SSH_PRIVATE_KEY", baselineBody, ExposedPathDecisionLogic::looksLikePrivateKey);
-        addIfMatches(findings, hostname, r, "EXPOSURE_PROMETHEUS_METRICS", baselineBody,
-                b -> b.contains("# HELP ") && b.contains("# TYPE "));
-        addIfMatches(findings, hostname, r, "EXPOSURE_SPRING_BOOT_H2_CONSOLE", baselineBody,
-                b -> b.contains("H2 Console") && b.contains("Driver Class"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_LARAVEL_TELESCOPE", baselineBody, b -> b.contains("id=\"telescope\""));
-        addIfMatches(findings, hostname, r, "EXPOSURE_ASPNET_TRACE_AXD", baselineBody,
-                b -> b.contains("Application Trace") && b.contains("Requests to the Application"));
-        addIfMatches(findings, hostname, r, "EXPOSURE_ASPNET_ELMAH", baselineBody, b -> b.contains("Error Log for"));
-        // Covers both web.config's XML <connectionStrings> element and appsettings.json's JSON
-        // "ConnectionStrings" key - whichever of the two candidate paths actually answered - since
-        // a connection string is the real secret-disclosure signal either format would carry.
-        if (addIfMatches(findings, hostname, r, "EXPOSURE_DOTNET_CONFIG_FILE", baselineBody,
-                b -> b.contains("connectionStrings") || b.contains("ConnectionStrings"))) {
+        addIfPositive(findings, hostname, r, "EXPOSURE_DS_STORE", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_DIRECTORY_LISTING", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_BACKUP_ARCHIVE", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_SQL_DUMP_FILE", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_PHP_INFO", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_SSH_PRIVATE_KEY", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_PROMETHEUS_METRICS", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_SPRING_BOOT_H2_CONSOLE", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_LARAVEL_TELESCOPE", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_ASPNET_TRACE_AXD", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_ASPNET_ELMAH", baselineBody);
+        if (addIfPositive(findings, hostname, r, "EXPOSURE_DOTNET_CONFIG_FILE", baselineBody)) {
             addSecretScanFinding(findings, hostname, r.get("EXPOSURE_DOTNET_CONFIG_FILE"), "web.config/appsettings.json");
         }
-        addIfMatches(findings, hostname, r, "EXPOSURE_ADMINER", baselineBody, b -> b.contains("name=\"auth[driver]\""));
-        // WordPress's own exact, stable fault message for a GET (rather than the POST its XML-RPC
-        // handler actually expects) - unambiguous and requires no POST body to trigger.
-        addIfMatches(findings, hostname, r, "EXPOSURE_WORDPRESS_XMLRPC", baselineBody,
-                b -> b.contains("XML-RPC server accepts POST requests only."));
-        // A real user listing is a JSON ARRAY of objects each carrying "slug" (often the real
-        // login username) and "name" - a hardened install instead returns a JSON OBJECT error
-        // like {"code":"rest_user_cannot_view",...}, which this trim().startsWith("[") check
-        // naturally excludes without needing a full JSON parse.
-        addIfMatches(findings, hostname, r, "EXPOSURE_WORDPRESS_USER_ENUMERATION", baselineBody,
-                b -> b.trim().startsWith("[") && b.contains("\"slug\"") && b.contains("\"name\""));
+        addIfPositive(findings, hostname, r, "EXPOSURE_ADMINER", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_WORDPRESS_XMLRPC", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_WORDPRESS_USER_ENUMERATION", baselineBody);
 
         // Not a catalog probe at all: reuses the baseline's own already-fetched response (a GET
         // to a deliberately-nonexistent path) rather than adding a new one, since the signal
@@ -207,102 +495,28 @@ public final class ExposedPathDecisionLogic {
             findings.add(finding("EXPOSURE_LARAVEL_DEBUG_MODE", hostname, result.baseline()));
         }
 
-        // Alt-port probes: different port/protocol than the baseline probe, so no soft-404-dupe guard applies -
-        // the content signature (a specific JSON shape) is the sole, sufficient guard here.
-        addAltPortIfMatches(findings, hostname + ":2375", r, "EXPOSURE_DOCKER_API", b -> b.contains("\"ApiVersion\""));
-        // Same real Docker API response shape as EXPOSURE_DOCKER_API above, just reached over the
-        // TLS-secured port instead - a real, documented misconfiguration (--tls without
-        // --tlsverify, or a server cert issued with no client-CA check) leaves this just as open.
-        addAltPortIfMatches(
-                findings, hostname + ":2376", r, "EXPOSURE_DOCKER_API_TLS", b -> b.contains("\"ApiVersion\""));
-        addAltPortIfMatches(findings, hostname + ":9200", r, "EXPOSURE_ELASTICSEARCH_UNAUTH",
-                b -> b.contains("\"cluster_name\"") || b.contains("you_know_for_search"));
-        addAltPortIfMatches(findings, hostname + ":8500", r, "EXPOSURE_CONSUL_UNAUTH",
-                b -> b.trim().matches("(?s)\"[0-9.]+:[0-9]+\""));
-        // The real /api/v1/status/config response wraps the full scrape configuration YAML in a
-        // "status":"success" envelope; a hardened install (e.g. an auth-requiring reverse proxy
-        // in front) would instead return an auth challenge or error page, never this shape.
-        addAltPortIfMatches(findings, hostname + ":9090", r, "EXPOSURE_PROMETHEUS_SERVER_UNAUTH",
-                b -> b.contains("\"status\":\"success\"") && b.contains("scrape_configs"));
-        // Solr's /admin/info/system response, when reachable, nests both a "solr_home" path and
-        // a "lucene" object - a combination specific to a real Solr admin API response, not a
-        // generic JSON error page. A hardened install (behind an auth-requiring reverse proxy)
-        // returns a 401/403 challenge instead.
-        addAltPortIfMatches(findings, hostname + ":8983", r, "EXPOSURE_SOLR_ADMIN_UNAUTH",
-                b -> b.contains("\"solr_home\"") && b.contains("\"lucene\""));
-        // A real unauthenticated _all_dbs response is a JSON ARRAY containing the literal
-        // "_users" system database name - present on every CouchDB install, modern or old. A
-        // hardened (post-2.0, admin-user-configured) instance instead returns a JSON OBJECT error
-        // ({"error":"unauthorized",...}), which the array-vs-object distinction naturally excludes.
-        addAltPortIfMatches(findings, hostname + ":5984", r, "EXPOSURE_COUCHDB_ADMIN_PARTY",
-                b -> b.trim().startsWith("[") && b.contains("_users"));
-        // A real unauthenticated Jupyter instance's /api/status is plain JSON carrying both of
-        // these keys; a token/password-protected install answers 403 instead (which
-        // addAltPortIfMatches' own status==200 gate already excludes regardless of body shape).
-        addAltPortIfMatches(findings, hostname + ":8888", r, "EXPOSURE_JUPYTER_UNAUTH",
-                b -> b.contains("\"started\"") && b.contains("\"kernels\""));
-        // Same false-positive guard EXPOSURE_PHPMYADMIN already established: require the
-        // distinctive page title AND a login-form-specific marker together, not just a stray
-        // mention of "pgAdmin" in unrelated page text. pgAdmin's login form uses an email field
-        // (not a plain username field like phpMyAdmin/Adminer), a distinctive quirk of its own.
-        addAltPortIfMatches(findings, hostname + ":5050", r, "EXPOSURE_PGADMIN",
-                b -> b.contains("pgAdmin 4") && b.contains("name=\"email\""));
-        // A real, readable Airflow DAG list is a JSON object with a "dags" array; an
-        // authentication-requiring instance answers 401/403 instead.
-        addAltPortIfMatches(findings, hostname + ":8080", r, "EXPOSURE_AIRFLOW_UNAUTH",
-                b -> b.contains("\"dags\""));
-        // MLflow has no authentication mechanism at all - reachability of its own tracking-server
-        // API, confirmed by a real "experiments" response shape, is itself the finding.
-        addAltPortIfMatches(findings, hostname + ":5000", r, "EXPOSURE_MLFLOW_UNAUTH",
-                b -> b.contains("\"experiments\""));
-        // etcd's gRPC-gateway response envelope always nests a "header" object whose
-        // "cluster_id" field is rendered as a JSON STRING (etcd's own int64-as-string encoding
-        // quirk, e.g. "cluster_id":"14841639068965178418") - a combination specific enough to
-        // confirm a genuine, successfully-executed KV query rather than merely "port 2379
-        // answers something" (an auth-rejecting response would instead carry a gRPC error code,
-        // not this envelope shape).
-        addAltPortIfMatches(findings, hostname + ":2379", r, "EXPOSURE_ETCD_UNAUTH",
-                b -> b.contains("\"header\"") && b.contains("\"cluster_id\""));
-        // Grafana/Mongo Express/Traefik's own conventional default ports - not independently
-        // live-verified against a real running instance the way some other checks in this file
-        // were (see ProductSlugMapper's own analogous caveat for an example of this codebase's
-        // convention for flagging that), worth confirming for real if these ever look
-        // suspiciously silent in production.
-        addAltPortIfMatches(findings, hostname + ":3000", r, "EXPOSURE_GRAFANA_UNAUTH",
-                b -> b.contains("\"database\"") && b.contains("\"version\""));
-        addAltPortIfMatches(findings, hostname + ":8081", r, "EXPOSURE_MONGO_EXPRESS_UNAUTH", b -> b.contains("Mongo Express"));
-        addAltPortIfMatches(findings, hostname + ":8080", r, "EXPOSURE_TRAEFIK_DASHBOARD_UNAUTH",
-                b -> b.contains("\"backends\"") && b.contains("\"frontends\""));
-        // Jenkins's own distinctive script-console page copy, present only when the page actually
-        // rendered rather than redirecting to a login form - this is unauthenticated Groovy
-        // scripting, i.e. direct remote code execution on the Jenkins host.
-        addAltPortIfMatches(findings, hostname + ":8080", r, "EXPOSURE_JENKINS_SCRIPT_CONSOLE_UNAUTH",
-                b -> b.contains("Type in an arbitrary Groovy script") && b.contains("name=\"script\""));
-        // A real Kubernetes API response to GET /api/v1/namespaces, when permitted, is
-        // "kind":"NamespaceList" - a response denied for lack of auth is instead
-        // "kind":"Status"/"reason":"Forbidden". Matching specifically on NamespaceList means this
-        // only fires on confirmed anonymous read access to real cluster data, not merely "port
-        // 6443 answers something" (which a properly-secured, mTLS-only API server would also do).
-        addAltPortIfMatches(findings, hostname + ":6443", r, "EXPOSURE_KUBERNETES_API_UNAUTH",
-                b -> b.contains("\"NamespaceList\""));
-        // Same NamespaceList fingerprint, same reasoning, different port/transport: `kubectl
-        // proxy`'s own default port (8001, plain HTTP) rather than the apiserver's own TLS port.
-        addAltPortIfMatches(findings, hostname + ":8001", r, "EXPOSURE_KUBECTL_PROXY_UNAUTH",
-                b -> b.contains("\"NamespaceList\""));
-        // Apache mod_status's own distinctive page heading - a classic, well-known information
-        // disclosure endpoint (Nikto's default checklist includes it) that discloses current
-        // requests in flight, including client IPs and the URLs/query strings being processed -
-        // routinely left enabled and world-reachable by default on a stock Apache install.
-        addIfMatches(findings, hostname, r, "EXPOSURE_APACHE_SERVER_STATUS", baselineBody,
-                b -> b.contains("Apache Server Status for"));
-        // nginx's own stub_status module - a direct parallel to Apache mod_status, same classic
-        // scanner checklist item, same "routinely left enabled by default" exposure. Discloses
-        // less per-request detail than mod_status (no client IPs/URLs, just aggregate connection
-        // and request counts), but still confirms internal infrastructure load/capacity, useful
-        // DoS-targeting recon. "server accepts handled requests" is the module's own fixed,
-        // unchanging label line - distinctive and stable across nginx versions.
-        addIfMatches(findings, hostname, r, "EXPOSURE_NGINX_STUB_STATUS", baselineBody,
-                b -> b.contains("Active connections:") && b.contains("server accepts handled requests"));
+        // Alt-port probes: the affected asset carries the port, so the same service found on two
+        // ports (Docker 2375/2376, Jenkins on the site vs on 8080) keeps separate findings.
+        addIfPositive(findings, hostname + ":2375", r, "EXPOSURE_DOCKER_API", baselineBody);
+        addIfPositive(findings, hostname + ":2376", r, "EXPOSURE_DOCKER_API_TLS", baselineBody);
+        addIfPositive(findings, hostname + ":9200", r, "EXPOSURE_ELASTICSEARCH_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8500", r, "EXPOSURE_CONSUL_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":9090", r, "EXPOSURE_PROMETHEUS_SERVER_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8983", r, "EXPOSURE_SOLR_ADMIN_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":5984", r, "EXPOSURE_COUCHDB_ADMIN_PARTY", baselineBody);
+        addIfPositive(findings, hostname + ":8888", r, "EXPOSURE_JUPYTER_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":5050", r, "EXPOSURE_PGADMIN", baselineBody);
+        addIfPositive(findings, hostname + ":8080", r, "EXPOSURE_AIRFLOW_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":5000", r, "EXPOSURE_MLFLOW_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":2379", r, "EXPOSURE_ETCD_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":3000", r, "EXPOSURE_GRAFANA_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8081", r, "EXPOSURE_MONGO_EXPRESS_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8080", r, "EXPOSURE_TRAEFIK_DASHBOARD_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8080", r, "EXPOSURE_JENKINS_SCRIPT_CONSOLE_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":6443", r, "EXPOSURE_KUBERNETES_API_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname + ":8001", r, "EXPOSURE_KUBECTL_PROXY_UNAUTH", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_APACHE_SERVER_STATUS", baselineBody);
+        addIfPositive(findings, hostname, r, "EXPOSURE_NGINX_STUB_STATUS", baselineBody);
 
         if (isRedisPositive(result.redisResponse())) {
             findings.add(finding("EXPOSURE_REDIS_UNAUTH", hostname + ":6379", Map.of()));
@@ -316,7 +530,7 @@ public final class ExposedPathDecisionLogic {
 
         // A successful /api/whoami with guest:guest confirms the default credential pair is both
         // active and reachable from outside localhost - a hardened or default-modern instance
-        // rejects it with 401, which addIfMatches-style status gating below treats as a negative.
+        // rejects it with 401, which the status gating below treats as a negative.
         ProbeResponse rabbitMq = result.rabbitMqResponse();
         if (rabbitMq != null && rabbitMq.status() == 200 && rabbitMq.body() != null
                 && rabbitMq.body().contains("\"name\":\"guest\"")) {
@@ -367,16 +581,6 @@ public final class ExposedPathDecisionLogic {
         }
     }
 
-    private static boolean matches(ProbeResponse response, String baselineBody, Predicate<String> positive) {
-        if (response == null || response.status() != 200 || response.body() == null) {
-            return false;
-        }
-        if (Objects.equals(response.body(), baselineBody)) {
-            return false; // soft-404: identical to what a nonexistent path returns
-        }
-        return positive.test(response.body());
-    }
-
     /**
      * Spring Boot Actuator, by default, answers with the {@code
      * vnd.spring-boot.actuator.v2+json}/{@code v3+json} content type when no
@@ -402,21 +606,10 @@ public final class ExposedPathDecisionLogic {
                 || body.contains("\"status\":\"UNKNOWN\"");
     }
 
-    private static boolean isHeapdumpPositive(ProbeResponse response) {
-        // Body is never downloaded for this probe (see ExposedPathFetcher) - content-type is the sole,
-        // deliberately strict signal, avoiding both a soft-404 false-positive and ever pulling a
-        // multi-gigabyte heap dump into memory just to look at it.
-        return response != null
-                && response.status() == 200
-                && response.contentType() != null
-                && response.contentType().toLowerCase(Locale.ROOT).contains("octet-stream");
-    }
-
-    private static boolean addIfMatches(
-            List<RawFinding> findings, String hostname, Map<String, ProbeResponse> r, String ruleId, String baselineBody,
-            Predicate<String> positive) {
-        if (matches(r.get(ruleId), baselineBody, positive)) {
-            findings.add(finding(ruleId, hostname, r.get(ruleId)));
+    private static boolean addIfPositive(
+            List<RawFinding> findings, String affectedAsset, Map<String, ProbeResponse> r, String ruleId, String baselineBody) {
+        if (isPositive(ruleId, r.get(ruleId), baselineBody)) {
+            findings.add(finding(ruleId, affectedAsset, r.get(ruleId)));
             return true;
         }
         return false;
@@ -452,14 +645,6 @@ public final class ExposedPathDecisionLogic {
                         "matchCount", matches.size(),
                         "previews", previews,
                         "url", response.url() == null ? "" : response.url())));
-    }
-
-    private static void addAltPortIfMatches(
-            List<RawFinding> findings, String assetWithPort, Map<String, ProbeResponse> r, String ruleId, Predicate<String> positive) {
-        ProbeResponse response = r.get(ruleId);
-        if (response != null && response.status() == 200 && response.body() != null && positive.test(response.body())) {
-            findings.add(finding(ruleId, assetWithPort, response));
-        }
     }
 
     /** KEY=value lines, not HTML, with at least one key that looks secret-shaped - avoids flagging arbitrary plain-text files merely named .env. */

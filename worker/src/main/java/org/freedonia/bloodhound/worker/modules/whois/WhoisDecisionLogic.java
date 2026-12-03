@@ -4,6 +4,8 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
+import org.freedonia.bloodhound.common.net.RegistrableDomains;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
@@ -19,6 +21,25 @@ public final class WhoisDecisionLogic {
     private static final long EXPIRING_SOON_DAYS = 30;
 
     private WhoisDecisionLogic() {}
+
+    /**
+     * The name WHOIS/RDAP is actually asked about for a target: its ICANN registrable domain. A
+     * registry holds registrations, not sub-domains - querying {@code app.example.com} came back
+     * empty (no WHOIS_* rule could ever fire for a sub-domain target), and the old last-label TLD
+     * split was right for {@code example.co.uk}'s server but still asked about the whole name.
+     *
+     * <p>Empty - skip the lookup - when the target sits under a PRIVATE-section suffix
+     * ({@code foo.github.io}): the registration that exists there is the platform operator's
+     * ({@code github.io}), and its expiry, lock state or registrar changes are not the customer's
+     * to act on; reporting them against the customer's target would be noise. Also empty for a
+     * target that is itself a public suffix or an IP literal, which has no registration at all.
+     */
+    public static Optional<String> lookupDomain(String targetHostname) {
+        if (RegistrableDomains.isUnderPrivateSuffix(targetHostname)) {
+            return Optional.empty();
+        }
+        return RegistrableDomains.registrableDomain(targetHostname);
+    }
 
     public static List<RawFinding> decide(String hostname, WhoisFields fields, Instant now) {
         List<RawFinding> findings = new java.util.ArrayList<>();

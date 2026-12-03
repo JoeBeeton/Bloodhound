@@ -1522,7 +1522,7 @@ The fingerprinted software on this asset has a CVE confirmed by CISA's Known Exp
 
 **Exposed Docker API alongside another serious finding** — 🔴 CRITICAL
 
-An unauthenticated Docker Engine API is already close to full host compromise on its own (it can create, run, and mount volumes into containers). A second Critical or High finding on the same asset means whatever that finding exposes - credentials, another service, a misconfiguration - can very plausibly be reached or escalated from inside a container the Docker API lets an attacker spin up.
+An unauthenticated Docker Engine API is already close to full host compromise on its own (it can create, run, and mount volumes into containers). A second, unrelated Critical or High finding on the same host means whatever that finding exposes - credentials, another service, a misconfiguration - can very plausibly be reached or escalated from inside a container the Docker API lets an attacker spin up.
 
 **Remediation:** Restrict the Docker API to localhost/a private network immediately and require TLS client-certificate authentication for any remote access. Then remediate the second contributing finding, since it is now reachable via a much wider blast radius than it would be alone.
 
@@ -1530,7 +1530,7 @@ An unauthenticated Docker Engine API is already close to full host compromise on
 
 **Exposed credentials with a reachable path to data** — 🔴 CRITICAL
 
-This host leaks live credentials or source (an exposed .env file, AWS credentials, or a full .git checkout) AND separately exposes an unauthenticated database or admin service on the same asset. Neither finding alone hands over data - together they are close to a complete credential-to-data pivot: an attacker does not need to guess or crack anything, just read the leaked secret and connect to the open service right next to it.
+This host leaks credentials or source (for example an exposed .env or config file, cloud or SSH keys, a heap dump, or a full .git checkout) AND separately exposes a database or admin service that was confirmed to answer without authentication on the same host. Neither finding alone hands over everything - together they're close to a complete credential-to-data pivot: an attacker doesn't need to guess or crack anything, just read the leaked secret and connect to the open service right next to it.
 
 **Remediation:** Remediate both contributing findings, but treat the credential exposure as the higher priority: rotate any secrets that may have been leaked immediately, then remove the exposed file/service and restrict access to the data store to only the hosts that genuinely need it.
 
@@ -1546,6 +1546,6 @@ This asset exposes both a full .git checkout (enabling reconstruction of the ent
 
 **Admin console reachable over weak or untrusted transport** — 🟠 HIGH
 
-An exposed admin console (Jenkins script console, phpMyAdmin, or an unauthenticated Kibana) is bad enough on its own. On this asset it is also reachable over a connection that is not safely encrypted - a self-signed/untrusted certificate, a legacy TLS protocol still accepted, or no HSTS - meaning credentials typed into that console are at real risk of interception in transit, not just abuse once reached.
+An exposed admin console (for example a Jenkins script console, phpMyAdmin, Adminer, or an unauthenticated Kibana) is bad enough on its own. On this host it's also reachable over a connection that isn't safely encrypted - an untrusted, expired, or mismatched certificate, a legacy TLS/SSL protocol still accepted, or plain HTTP that is never redirected to HTTPS - meaning credentials typed into that console are at real risk of interception in transit, not just abuse once reached.
 
-**Remediation:** Restrict access to the admin console (network-level allowlisting or authentication in front of it) and fix the TLS configuration on this host - a valid trusted certificate, modern protocol versions only, and HSTS enabled.
+**Remediation:** Restrict access to the admin console (network-level allowlisting or authentication in front of it) and fix the transport on this host - a valid, trusted, unexpired certificate that matches the hostname, modern protocol versions only, and plain HTTP redirected to HTTPS.

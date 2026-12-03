@@ -197,4 +197,167 @@ class ZapAlertMapperTest {
                 .containsAll(ZapNoiseRules.ACTIVE_SCANNER_IDS)
                 .containsAll(ZapNoiseRules.PASSIVE_SCANNER_IDS);
     }
+
+    // --- per-host aggregation, native duplicates, confidence ---------------------------------
+
+    private static ZapAlert full(String pluginId, String alertRef, String name, String risk, String confidence,
+            String url, String param) {
+        return new ZapAlert(pluginId, name, risk, confidence, "description", "solution", "reference", url, param,
+                "", "", alertRef);
+    }
+
+    @Test
+    void siteWideHeaderAlert_becomesOneFindingPerHost_withTheUrlsInEvidence() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("10037", "10037", "X-Powered-By", "Low", "Medium", "https://app.example.com/b", null),
+                full("10037", "10037", "X-Powered-By", "Low", "Medium", "https://app.example.com/", null),
+                full("10037", "10037", "X-Powered-By", "Low", "Medium", "https://App.Example.com/a?x=1", null)));
+
+        assertThat(findings).hasSize(1);
+        RawFinding f = findings.get(0);
+        assertThat(f.ruleId()).isEqualTo("ZAP_ALERT_10037");
+        assertThat(f.affectedAsset()).isEqualTo("app.example.com");
+        assertThat(f.evidence().get("urls")).asList().containsExactly(
+                "https://App.Example.com/a?x=1", "https://app.example.com/", "https://app.example.com/b");
+        assertThat(f.evidence()).containsEntry("urlCount", 3);
+    }
+
+    @Test
+    void perHostUrlList_isBounded_butTheCountIsNot() {
+        List<ZapAlert> alerts = new java.util.ArrayList<>();
+        for (int i = 0; i < 15; i++) {
+            alerts.add(full("10037", "10037", "X-Powered-By", "Low", "Medium", "https://app.example.com/p" + i, null));
+        }
+
+        RawFinding f = ZapAlertMapper.map(alerts).get(0);
+
+        assertThat(f.evidence().get("urls")).asList().hasSize(ZapAlertMapper.MAX_URLS_IN_EVIDENCE);
+        assertThat(f.evidence()).containsEntry("urlCount", 15);
+    }
+
+    @Test
+    void activeInjectionAlert_staysOnePerUrl() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("40018", "40018", "SQL Injection", "High", "Medium", "https://app.example.com/login", "user"),
+                full("40018", "40018", "SQL Injection", "High", "Medium", "https://app.example.com/search", "q")));
+
+        assertThat(findings).extracting(RawFinding::affectedAsset)
+                .containsExactly("https://app.example.com/login", "https://app.example.com/search");
+        assertThat(findings.get(0).evidence()).doesNotContainKeys("urls", "urlCount");
+    }
+
+    @Test
+    void contentAlertNotOnTheSiteWideList_staysOnePerUrl() {
+        // 10003 names a different library per URL - merging would lose all but one.
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("10003", "10003", "Vulnerable JS Library", "Medium", "Medium", "https://app.example.com/a.js", null),
+                full("10003", "10003", "Vulnerable JS Library", "Medium", "Medium", "https://app.example.com/b.js", null)));
+
+        assertThat(findings).hasSize(2);
+    }
+
+    @Test
+    void cookieAlerts_onePerCookiePerHost_inTheNativeCookieAssetShape() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("10010", "10010", "Cookie No HttpOnly Flag", "Low", "Medium", "https://app.example.com/login", "sid"),
+                full("10010", "10010", "Cookie No HttpOnly Flag", "Low", "Medium", "https://app.example.com/cart", "sid"),
+                full("10010", "10010", "Cookie No HttpOnly Flag", "Low", "Medium", "https://app.example.com/cart", "cart")));
+
+        assertThat(findings).extracting(RawFinding::affectedAsset)
+                .containsExactlyInAnyOrder("app.example.com: sid", "app.example.com: cart");
+    }
+
+    @Test
+    void nativeDuplicate_isDropped_otherAlertsOfTheSamePluginAreKept() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("10038", "10038-1", "Content Security Policy (CSP) Header Not Set", "Medium", "High",
+                        "https://app.example.com/", null),
+                full("10038", "10038-3", "Content Security Policy (CSP) Report-Only Header Found", "Informational", "High",
+                        "https://app.example.com/a", null),
+                full("10035", "10035-1", "Strict-Transport-Security Header Not Set", "Low", "High",
+                        "https://app.example.com/", null),
+                full("10021", "10021", "X-Content-Type-Options Header Missing", "Low", "Medium",
+                        "https://app.example.com/", null)));
+
+        assertThat(findings).hasSize(1);
+        assertThat(findings.get(0).title()).isEqualTo("Content Security Policy (CSP) Report-Only Header Found");
+    }
+
+    @Test
+    void cookieDuplicate_droppedOnlyWhenTheCookieIsAlsoSetAtTheRoot() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                // "sid" is set by the root response - the one the native cookie rules judge.
+                full("10011", "10011", "Cookie Without Secure Flag", "Low", "Medium", "https://app.example.com/", "sid"),
+                full("10011", "10011", "Cookie Without Secure Flag", "Low", "Medium", "https://app.example.com/a", "sid"),
+                // "auth" only appears on /login: native never saw it.
+                full("10011", "10011", "Cookie Without Secure Flag", "Low", "Medium", "https://app.example.com/login", "auth")));
+
+        assertThat(findings).extracting(RawFinding::affectedAsset).containsExactly("app.example.com: auth");
+    }
+
+    @Test
+    void falsePositiveConfidence_isDropped() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("40012", "40012", "XSS", "High", "False Positive", "https://app.example.com/a", "q")));
+
+        assertThat(findings).isEmpty();
+    }
+
+    @Test
+    void lowConfidence_isKeptOneSeverityLower_withZapsRiskInEvidence() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("40012", "40012", "XSS", "High", "Low", "https://app.example.com/a", "q"),
+                full("10027", "10027", "Suspicious Comments", "Informational", "Low", "https://app.example.com/b", null)));
+
+        assertThat(findings.get(0).severity()).isEqualTo(Severity.MEDIUM);
+        assertThat(findings.get(0).evidence())
+                .containsEntry("confidence", "Low")
+                .containsEntry("lowConfidenceSeverityLoweredFrom", "HIGH");
+        assertThat(findings.get(1).severity()).isEqualTo(Severity.INFO);
+        assertThat(findings.get(1).evidence()).doesNotContainKey("lowConfidenceSeverityLoweredFrom");
+    }
+
+    @Test
+    void mediumAndHighConfidence_keepZapsSeverity() {
+        assertThat(ZapAlertMapper.effectiveSeverity(full("1", "1", "n", "High", "Medium", "https://a.example.com/", null)))
+                .isEqualTo(Severity.HIGH);
+        assertThat(ZapAlertMapper.effectiveSeverity(full("1", "1", "n", "High", "Confirmed", "https://a.example.com/", null)))
+                .isEqualTo(Severity.HIGH);
+        assertThat(ZapAlertMapper.effectiveSeverity(full("1", "1", "n", "High", null, "https://a.example.com/", null)))
+                .isEqualTo(Severity.HIGH);
+    }
+
+    @Test
+    void perHostGroup_takesTheMostSevereAlert_andNamesTheOthers_regardlessOfOrder() {
+        ZapAlert wildcard = full("10055", "10055-4", "CSP: Wildcard Directive", "Medium", "High",
+                "https://app.example.com/b", null);
+        ZapAlert styleInline = full("10055", "10055-6", "CSP: style-src unsafe-inline", "Low", "High",
+                "https://app.example.com/a", null);
+
+        RawFinding forward = ZapAlertMapper.map(List.of(styleInline, wildcard)).get(0);
+        RawFinding backward = ZapAlertMapper.map(List.of(wildcard, styleInline)).get(0);
+
+        assertThat(forward).isEqualTo(backward);
+        assertThat(forward.title()).isEqualTo("CSP: Wildcard Directive");
+        assertThat(forward.severity()).isEqualTo(Severity.MEDIUM);
+        assertThat(forward.evidence().get("alerts")).asList()
+                .containsExactly("CSP: Wildcard Directive", "CSP: style-src unsafe-inline");
+    }
+
+    @Test
+    void siteWideAlertWithoutAParseableHost_fallsBackToItsUrl() {
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(
+                full("10037", "10037", "X-Powered-By", "Low", "Medium", "not a url", null)));
+
+        assertThat(findings.get(0).affectedAsset()).isEqualTo("not a url");
+    }
+
+    @Test
+    void rootUrl_detection() {
+        assertThat(ZapAlertMapper.isRootUrl("https://app.example.com")).isTrue();
+        assertThat(ZapAlertMapper.isRootUrl("https://app.example.com/")).isTrue();
+        assertThat(ZapAlertMapper.isRootUrl("https://app.example.com/?a=1")).isFalse();
+        assertThat(ZapAlertMapper.isRootUrl("https://app.example.com/login")).isFalse();
+        assertThat(ZapAlertMapper.isRootUrl(null)).isFalse();
+    }
 }

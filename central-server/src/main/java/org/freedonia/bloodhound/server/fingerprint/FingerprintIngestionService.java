@@ -17,12 +17,30 @@ import org.springframework.stereotype.Service;
 @Service
 public class FingerprintIngestionService {
 
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(FingerprintIngestionService.class);
+
     private final FingerprintRepository fingerprintRepository;
 
     public FingerprintIngestionService(FingerprintRepository fingerprintRepository) {
         this.fingerprintRepository = fingerprintRepository;
     }
 
+    /**
+     * Per host the worker reported:
+     * <ul>
+     *   <li>evaluated (the default, and what an older worker's entries mean): the stored row is
+     *       replaced whole, so a technology the host no longer shows - an upgrade, or a
+     *       technology that was only ever the redirect destination's - is gone from it, and the
+     *       CVE/EOL schedulers resolve the TECH_* findings derived from it (see
+     *       StaleSynthesizedFindings).
+     *   <li>{@code evaluated: false} (a 5xx, 429 or WAF challenge - the same "not gradeable" the
+     *       HTTP header module uses): the stored row is kept as it is, because that response says
+     *       nothing about what the host runs; only a host with no row yet gets one.
+     *   <li>{@code hostsWithoutAddress} (the name no longer resolves at all): the row is deleted.
+     * </ul>
+     * A host the run attempted but that did not answer, and every host outside this run's
+     * rotating batch, is not mentioned and keeps its row.
+     */
     public void ingest(UUID targetId, Map<String, Object> rawMetadata) {
         for (Map<String, Object> entry : extractFingerprintList(rawMetadata)) {
             String hostname = stringOrNull(entry.get("hostname"));
@@ -30,14 +48,33 @@ public class FingerprintIngestionService {
                 continue;
             }
             List<Technology> technologies = extractTechnologies(entry.get("technologies"));
-            fingerprintRepository.upsert(
-                    targetId,
-                    hostname,
-                    technologies,
-                    stringOrNull(entry.get("hostingProvider")),
-                    stringOrNull(entry.get("hostingAsn")),
-                    stringOrNull(entry.get("hostingAsnOrg")),
-                    extractStringList(entry.get("thirdPartyOrigins")));
+            boolean evaluated = !Boolean.FALSE.equals(entry.get("evaluated"));
+            if (evaluated) {
+                fingerprintRepository.upsert(
+                        targetId,
+                        hostname,
+                        technologies,
+                        stringOrNull(entry.get("hostingProvider")),
+                        stringOrNull(entry.get("hostingAsn")),
+                        stringOrNull(entry.get("hostingAsnOrg")),
+                        extractStringList(entry.get("thirdPartyOrigins")));
+            } else {
+                fingerprintRepository.insertIfAbsent(
+                        targetId,
+                        hostname,
+                        technologies,
+                        stringOrNull(entry.get("hostingProvider")),
+                        stringOrNull(entry.get("hostingAsn")),
+                        stringOrNull(entry.get("hostingAsnOrg")),
+                        extractStringList(entry.get("thirdPartyOrigins")));
+            }
+        }
+        List<String> gone = rawMetadata == null ? List.of() : extractStringList(rawMetadata.get("hostsWithoutAddress"));
+        if (!gone.isEmpty()) {
+            int deleted = fingerprintRepository.deleteHosts(targetId, gone);
+            if (deleted > 0) {
+                log.info("Dropped {} stored fingerprint(s) for target {}: host(s) no longer resolve {}", deleted, targetId, gone);
+            }
         }
     }
 

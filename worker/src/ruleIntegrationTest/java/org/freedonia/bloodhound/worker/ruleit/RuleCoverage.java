@@ -41,8 +41,6 @@ class RuleCoverage {
             "TECH_KNOWN_EXPLOITED_VULNERABILITY",
             "TECH_EOL_SOFTWARE_DETECTED",
             "TECH_EOL_APPROACHING",
-            "COMPOUND_CREDENTIAL_TO_DATA_PIVOT",
-            "COMPOUND_CONTAINER_ESCAPE_AMPLIFICATION",
             "COMPOUND_ACTIVELY_EXPLOITED_EXPOSURE");
 
     /** A sample of rules the fixture tests require. The gap list must not swallow them. */
@@ -86,7 +84,9 @@ class RuleCoverage {
             "TYPOSQUAT_DOMAIN_REGISTERED",
             "BRAND_TYPOSQUAT_MX_CONFIGURED",
             "COMPOUND_SOURCE_AND_CREDENTIAL_EXPOSURE",
-            "COMPOUND_INTERCEPTABLE_ADMIN_ACCESS");
+            "COMPOUND_INTERCEPTABLE_ADMIN_ACCESS",
+            "COMPOUND_CREDENTIAL_TO_DATA_PIVOT",
+            "COMPOUND_CONTAINER_ESCAPE_AMPLIFICATION");
 
     @Test
     void gapListDoesNotIncludeRulesTheFixtureFires() {

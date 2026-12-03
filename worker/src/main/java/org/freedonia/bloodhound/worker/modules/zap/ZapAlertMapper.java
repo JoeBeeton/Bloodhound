@@ -1,14 +1,19 @@
 package org.freedonia.bloodhound.worker.modules.zap;
 
+import java.net.URI;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
 import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
+import org.freedonia.bloodhound.worker.modules.common.NativeRuleDuplicates;
 
 /**
  * Pure interpretation of ZAP alerts into findings - no network/JSON work
@@ -20,51 +25,227 @@ import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
  * title, description and remediation text per alert - there's nothing to add
  * by hand-writing rules_catalog copy for each one, and no rules_catalog seed
  * rows are needed for this module: findings are fully self-describing (see
- * RawFinding's title/description fields), and category WEB_APP is outside
- * ScoringEngine's fixed weight table (same precedent as WHOIS/BREACH) so no
- * weight lookup ever touches these rule_ids either. The one cost: WEB_APP
- * findings don't show up in the /admin/rules-catalog documentation page,
- * since that page only lists what's actually seeded - acceptable since ZAP's
- * own alert reference (the "reference" field/URL) already documents each one.
+ * RawFinding's title/description fields). Category WEB_APP does carry a
+ * ScoringEngine weight (0.15), so every duplicate or per-URL repeat emitted
+ * here costs score - which is why native duplicates are dropped and site-wide
+ * alerts are folded to one finding per host (see {@link #map}).
+ *
+ * <p>Asset shapes: the alert URL (default), the hostname (site-wide header
+ * alerts), or "host: cookieName" (cookie alerts) - see {@link ZapAlertGrouping}.
+ * Reconciliation is per job host via scan_scope, which all three shapes share.
  */
 public final class ZapAlertMapper {
 
+    /** How many affected URLs a per-host finding lists; {@code urlCount} carries the full number. */
+    static final int MAX_URLS_IN_EVIDENCE = 10;
+
     private ZapAlertMapper() {}
 
+    /**
+     * Pipeline, in order: drop noise plugins and "False Positive"-confidence alerts; drop alerts a
+     * native rule already reports ({@link NativeRuleDuplicates}); group what is left by plugin and
+     * asset ({@link ZapAlertGrouping} decides whether the asset is the URL, the host, or the
+     * host's cookie); emit one finding per group.
+     */
     public static List<RawFinding> map(List<ZapAlert> alerts) {
-        List<RawFinding> findings = new java.util.ArrayList<>();
-        Set<String> seen = new LinkedHashSet<>();
+        List<ZapAlert> kept = new ArrayList<>();
         for (ZapAlert alert : alerts) {
-            if (ZapNoiseRules.IGNORED_PLUGIN_IDS.contains(alert.pluginId())) {
-                continue;
+            if (!ZapNoiseRules.IGNORED_PLUGIN_IDS.contains(alert.pluginId())
+                    && confidenceRank(alert.confidence()) > FALSE_POSITIVE) {
+                kept.add(alert);
             }
-            String dedupKey = alert.pluginId() + "|" + alert.url();
-            if (!seen.add(dedupKey)) {
-                continue;
-            }
-            Map<String, Object> evidence = new LinkedHashMap<>();
-            putIfPresent(evidence, "solution", alert.solution());
-            putIfPresent(evidence, "reference", alert.reference());
-            // A security review found param/evidence copied verbatim - ZAP's own "evidence" field
-            // is deliberately the exact matched substring from the request/response (a token,
-            // cookie value, injected payload echoed back, etc.), and "param" is often the request
-            // parameter name+value pair that triggered the alert. See EvidenceRedaction's own doc
-            // for why a hash + length, not a partial preview, replaces the raw value here.
-            putIfPresent(evidence, "param", EvidenceRedaction.redact(alert.param()));
-            putIfPresent(evidence, "evidence", EvidenceRedaction.redact(alert.evidence()));
-            putIfPresent(evidence, "confidence", alert.confidence());
-            putIfPresent(evidence, "other", alert.other());
+        }
+        kept = withoutNativeDuplicates(kept);
 
-            findings.add(new RawFinding(
-                    "ZAP_ALERT_" + alert.pluginId(),
-                    severityFor(alert.risk()),
-                    Category.WEB_APP,
-                    alert.name() == null ? "ZAP alert (plugin " + alert.pluginId() + ")" : alert.name(),
-                    describe(alert),
-                    alert.url() == null ? "" : alert.url(),
-                    evidence));
+        Map<String, List<ZapAlert>> groups = new LinkedHashMap<>();
+        for (ZapAlert alert : kept) {
+            groups.computeIfAbsent(alert.pluginId() + "|" + assetFor(alert), k -> new ArrayList<>()).add(alert);
+        }
+        List<RawFinding> findings = new ArrayList<>();
+        for (List<ZapAlert> group : groups.values()) {
+            findings.add(toFinding(group));
         }
         return findings;
+    }
+
+    /**
+     * A ROOT_URL_ONLY entry (cookies) is dropped only for a cookie ZAP also saw set on the host's
+     * root URL - the response the native cookie rules judge - and then for every URL that cookie
+     * was seen on, since it is the same cookie.
+     */
+    private static List<ZapAlert> withoutNativeDuplicates(List<ZapAlert> alerts) {
+        Set<String> cookiesSetAtRoot = new HashSet<>();
+        for (ZapAlert alert : alerts) {
+            NativeRuleDuplicates.forZapAlert(alert.alertRef(), alert.pluginId())
+                    .filter(e -> e.scope() == NativeRuleDuplicates.Scope.ROOT_URL_ONLY)
+                    .filter(e -> isRootUrl(alert.url()))
+                    .ifPresent(e -> cookiesSetAtRoot.add(cookieKey(alert)));
+        }
+        List<ZapAlert> result = new ArrayList<>();
+        for (ZapAlert alert : alerts) {
+            boolean duplicate = NativeRuleDuplicates.forZapAlert(alert.alertRef(), alert.pluginId())
+                    .map(e -> e.scope() == NativeRuleDuplicates.Scope.ANY_URL || cookiesSetAtRoot.contains(cookieKey(alert)))
+                    .orElse(false);
+            if (!duplicate) {
+                result.add(alert);
+            }
+        }
+        return result;
+    }
+
+    private static String cookieKey(ZapAlert alert) {
+        return alert.pluginId() + "|" + alert.alertRef() + "|" + hostOf(alert.url()) + "|" + alert.param();
+    }
+
+    /**
+     * The finding's affected_asset. A per-host asset falls back to the URL when the URL has no
+     * parseable host, so a malformed alert is still reported rather than merged under "".
+     */
+    static String assetFor(ZapAlert alert) {
+        String url = alert.url() == null ? "" : alert.url();
+        ZapAlertGrouping.Mode mode = ZapAlertGrouping.modeFor(alert.pluginId());
+        String host = mode == ZapAlertGrouping.Mode.PER_URL ? null : hostOf(url);
+        if (host == null) {
+            return url;
+        }
+        // The length cap keeps the asset inside FindingPayload's 500-char bound; a "cookie name"
+        // that long is not one, and the per-host asset is the safe fallback.
+        if (mode == ZapAlertGrouping.Mode.PER_COOKIE && alert.param() != null && !alert.param().isBlank()
+                && alert.param().trim().length() <= 200) {
+            return host + ": " + alert.param().trim();
+        }
+        return host;
+    }
+
+    /**
+     * Lower-cased URI host. V129 derives the same string in SQL for existing rows
+     * ({@code lower(substring(url from '^https?://([^/:?#]+)'))}); keep the two in step.
+     */
+    static String hostOf(String url) {
+        if (url == null || url.isBlank()) {
+            return null;
+        }
+        try {
+            String host = URI.create(url.trim().replace(" ", "%20")).getHost();
+            return host == null || host.isBlank() ? null : host.toLowerCase(Locale.ROOT);
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
+    static boolean isRootUrl(String url) {
+        if (url == null) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(url.trim().replace(" ", "%20"));
+            String path = uri.getRawPath();
+            return uri.getHost() != null && (path == null || path.isEmpty() || path.equals("/")) && uri.getRawQuery() == null;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    private static RawFinding toFinding(List<ZapAlert> group) {
+        // Representative: the most severe alert (after the confidence adjustment), then the most
+        // confident, then the first URL in sorted order - so a re-run producing the same alerts
+        // in a different order produces the same finding.
+        ZapAlert rep = group.stream()
+                .min(Comparator.comparing(ZapAlertMapper::effectiveSeverity)
+                        .thenComparing(a -> -confidenceRank(a.confidence()))
+                        .thenComparing(a -> a.url() == null ? "" : a.url()))
+                .orElseThrow();
+        Severity severity = effectiveSeverity(rep);
+
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        putIfPresent(evidence, "solution", rep.solution());
+        putIfPresent(evidence, "reference", rep.reference());
+        // A security review found param/evidence copied verbatim - ZAP's own "evidence" field is
+        // deliberately the exact matched substring from the request/response (a token, cookie
+        // value, injected payload echoed back, etc.), and "param" is often the request parameter
+        // name+value pair that triggered the alert. See EvidenceRedaction's own doc for why a
+        // hash + length, not a partial preview, replaces the raw value here. (A PER_COOKIE asset
+        // does carry the cookie name in clear, as the native cookie rules' assets do: ZAP puts
+        // only the name in param for those plugins.)
+        putIfPresent(evidence, "param", EvidenceRedaction.redact(rep.param()));
+        putIfPresent(evidence, "evidence", EvidenceRedaction.redact(rep.evidence()));
+        putIfPresent(evidence, "confidence", rep.confidence());
+        Severity zapSeverity = severityFor(rep.risk());
+        if (zapSeverity != severity) {
+            evidence.put("lowConfidenceSeverityLoweredFrom", zapSeverity.name());
+        }
+        putIfPresent(evidence, "other", rep.other());
+        if (ZapAlertGrouping.modeFor(rep.pluginId()) != ZapAlertGrouping.Mode.PER_URL) {
+            List<String> urls = group.stream()
+                    .map(ZapAlert::url)
+                    .filter(u -> u != null && !u.isBlank())
+                    .distinct()
+                    .sorted()
+                    .toList();
+            evidence.put("urls", urls.subList(0, Math.min(urls.size(), MAX_URLS_IN_EVIDENCE)));
+            evidence.put("urlCount", urls.size());
+            // One plugin can raise several kinds of alert (10055: wildcard directive,
+            // unsafe-inline, ...); the finding is titled after the most severe, the rest named here.
+            List<String> names = group.stream()
+                    .map(ZapAlert::name)
+                    .filter(n -> n != null && !n.isBlank())
+                    .distinct()
+                    .sorted()
+                    .toList();
+            if (names.size() > 1) {
+                evidence.put("alerts", names);
+            }
+        }
+
+        return new RawFinding(
+                "ZAP_ALERT_" + rep.pluginId(),
+                severity,
+                Category.WEB_APP,
+                rep.name() == null ? "ZAP alert (plugin " + rep.pluginId() + ")" : rep.name(),
+                describe(rep),
+                assetFor(rep),
+                evidence);
+    }
+
+    private static final int FALSE_POSITIVE = 0;
+    private static final int LOW = 1;
+    private static final int UNSTATED = 2;
+
+    /**
+     * ZAP's confidence levels, ranked. "False Positive" is ZAP saying the alert is wrong (set by
+     * an alert filter or a user) and is dropped. Anything unrecognised ranks as Medium, i.e. is
+     * taken at face value, as before.
+     */
+    static int confidenceRank(String confidence) {
+        if (confidence == null) {
+            return UNSTATED;
+        }
+        return switch (confidence.trim().toLowerCase(Locale.ROOT)) {
+            case "false positive" -> FALSE_POSITIVE;
+            case "low" -> LOW;
+            case "high" -> 3;
+            case "confirmed" -> 4;
+            default -> UNSTATED;
+        };
+    }
+
+    /**
+     * Low confidence is ZAP's own "probably, but this check is guess-prone" - kept, since a
+     * low-confidence active result (a timing-based injection, say) can still be real and is
+     * worth a look, but one severity step down so these alerts don't weigh in WEB_APP scoring as
+     * much as ZAP's confident ones. The ZAP risk is preserved in evidence.
+     */
+    static Severity effectiveSeverity(ZapAlert alert) {
+        Severity severity = severityFor(alert.risk());
+        if (confidenceRank(alert.confidence()) != LOW) {
+            return severity;
+        }
+        return switch (severity) {
+            case CRITICAL -> Severity.HIGH;
+            case HIGH -> Severity.MEDIUM;
+            case MEDIUM -> Severity.LOW;
+            case LOW, INFO -> Severity.INFO;
+        };
     }
 
     /**
@@ -89,7 +270,7 @@ public final class ZapAlertMapper {
         if (zapRisk == null) {
             return Severity.INFO;
         }
-        return switch (zapRisk.trim().toLowerCase(java.util.Locale.ROOT)) {
+        return switch (zapRisk.trim().toLowerCase(Locale.ROOT)) {
             case "high" -> Severity.HIGH;
             case "medium" -> Severity.MEDIUM;
             case "low" -> Severity.LOW;

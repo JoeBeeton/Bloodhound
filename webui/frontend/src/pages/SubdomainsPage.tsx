@@ -5,6 +5,7 @@ import { ErrorState } from "../components/ErrorState";
 import { HostingBadge } from "../components/TechHostingPanel";
 import { Shell } from "../components/Shell";
 import { apiFetch, readErrorMessage, totalCountFromResponse } from "../lib/apiClient";
+import { findingAssetHost } from "../lib/findingAsset";
 import type { Finding, FingerprintEntry, Severity, Subdomain, Target } from "../lib/types";
 import { usePageTitle } from "../lib/usePageTitle";
 
@@ -187,9 +188,10 @@ export function SubdomainsPage() {
   const findingsByHostname = useMemo(() => {
     const map = new Map<string, Finding[]>();
     for (const f of findingsQuery.data?.items ?? []) {
-      const list = map.get(f.affectedAsset) ?? [];
+      const host = findingAssetHost(f.affectedAsset);
+      const list = map.get(host) ?? [];
       list.push(f);
-      map.set(f.affectedAsset, list);
+      map.set(host, list);
     }
     return map;
   }, [findingsQuery.data]);

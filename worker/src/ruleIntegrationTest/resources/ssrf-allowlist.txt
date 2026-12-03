@@ -2,9 +2,15 @@
 # One exact hostname per line. SafeAddressValidator reads these as BLOODHOUND_SSRF_ALLOWLIST.
 headers-missing.bh.test
 headers-csp.bh.test
+headers-redirect.bh.test
+headers-down.bh.test
 exposure.bh.test
 exposure-index.bh.test
+exposure-catchall.bh.test
+exposure-redirect.bh.test
 docs.bh.test
+docs-redirect.bh.test
+tech-redirect.bh.test
 tls-bad.bh.test
 tls-soon.bh.test
 tls-hsts-none.bh.test

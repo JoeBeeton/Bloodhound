@@ -1,11 +1,14 @@
 package org.freedonia.bloodhound.worker.modules.exposure;
 
 import java.util.Map;
+import java.util.Set;
 
 /**
  * @param baseline response to a definitely-nonexistent random path, used by decision logic
  *     to suppress "soft-404" sites that return 200 for every path
- * @param responses ruleId -> best (first 200, else last attempted) response
+ * @param responses ruleId -> the first candidate response that matched the rule's signature,
+ *     else the last reachable one (see ExposedPathDecisionLogic#firstPositive); absent when the
+ *     probe never finished
  * @param redisResponse raw bytes-as-string read after sending INFO\r\n to :6379, or null if unreachable
  * @param sourceMapResponses same-host {@code <script src>} URL (as found on the homepage) -> the
  *     response fetched for that same URL with ".map" appended - see EXPOSURE_JS_SOURCE_MAP
@@ -23,6 +26,11 @@ import java.util.Map;
  *     set sourceMapResponses derives from) -> the response fetched for that URL itself (not a
  *     ".map" sibling) - the input to the JS-bundle secret scan, see
  *     ExposedPathDecisionLogic#addSecretScanFinding
+ * @param inconclusiveRules catalog rule ids that did not match and could not be called clean:
+ *     a default-port candidate got no HTTP response at all (timeout, reset, TLS failure) on a host
+ *     whose baseline did answer, or the probe never finished. An alt-port connection failure is
+ *     not listed - a closed or filtered port is the ordinary negative there. See
+ *     ExposedPathDecisionLogic#unevaluatedRules
  */
 public record ExposedPathFetchResult(
         ProbeResponse baseline,
@@ -33,7 +41,23 @@ public record ExposedPathFetchResult(
         ProbeResponse rabbitMqResponse,
         String vncResponse,
         String snmpResponse,
-        Map<String, ProbeResponse> scriptBodyResponses) {
+        Map<String, ProbeResponse> scriptBodyResponses,
+        Set<String> inconclusiveRules) {
+
+    /** Test convenience - every field the decision tests set, with no inconclusive rules. */
+    ExposedPathFetchResult(
+            ProbeResponse baseline,
+            Map<String, ProbeResponse> responses,
+            String redisResponse,
+            Map<String, ProbeResponse> sourceMapResponses,
+            Map<Integer, String> jdwpResponses,
+            ProbeResponse rabbitMqResponse,
+            String vncResponse,
+            String snmpResponse,
+            Map<String, ProbeResponse> scriptBodyResponses) {
+        this(baseline, responses, redisResponse, sourceMapResponses, jdwpResponses, rabbitMqResponse, vncResponse,
+                snmpResponse, scriptBodyResponses, Set.of());
+    }
 
     /** Test convenience - production code always populates every field below baseline/responses/redisResponse. */
     ExposedPathFetchResult(ProbeResponse baseline, Map<String, ProbeResponse> responses, String redisResponse) {

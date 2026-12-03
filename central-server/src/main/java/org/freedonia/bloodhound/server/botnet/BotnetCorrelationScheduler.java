@@ -151,7 +151,9 @@ public class BotnetCorrelationScheduler {
                         + "unrelated tenants, so a shared-hosting/cloud IP that was previously used by "
                         + "the botnet operator and has since been reassigned to this target is a real, "
                         + "non-malicious possibility worth ruling out first.",
-                candidate.hostname(),
+                // One finding per (host, listed IP): a host with two listed addresses (multi-A, or
+                // v4 plus v6) used to share one bare-host key, and all but the first were dropped.
+                candidate.hostname() + " (" + match.ipAddress() + ")",
                 evidence);
     }
 }

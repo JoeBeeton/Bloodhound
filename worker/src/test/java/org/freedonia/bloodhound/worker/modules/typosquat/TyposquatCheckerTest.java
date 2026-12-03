@@ -16,6 +16,7 @@ import java.io.ByteArrayOutputStream;
 import java.util.List;
 import java.util.Map;
 import javax.imageio.ImageIO;
+import org.freedonia.bloodhound.worker.modules.common.FakeDns;
 import org.freedonia.bloodhound.worker.modules.subdomain.SubdomainDnsResolver;
 import org.freedonia.bloodhound.worker.modules.whois.WhoisFetcher;
 import org.junit.jupiter.api.Test;
@@ -24,7 +25,8 @@ class TyposquatCheckerTest {
 
     private static final String ROOT_HOSTNAME = "realsite.com";
 
-    private final SubdomainDnsResolver dnsResolver = mock(SubdomainDnsResolver.class);
+    private final FakeDns dns = new FakeDns();
+    private final SubdomainDnsResolver dnsResolver = new SubdomainDnsResolver(dns);
     private final WhoisFetcher whoisFetcher = mock(WhoisFetcher.class);
     private final TyposquatScreenshotter screenshotter = mock(TyposquatScreenshotter.class);
     private final TyposquatPageProbe pageProbe = mock(TyposquatPageProbe.class);
@@ -55,17 +57,10 @@ class TyposquatCheckerTest {
     @Test
     void resolvingCandidateUnderAWildcardedParentZone_flaggedAsWildcardArtifact() {
         var candidate = new PermutationGenerator.Candidate("example.c-o.uk", "HYPHENATION");
-        when(dnsResolver.resolveAll(List.of("example.c-o.uk"))).thenReturn(Map.of("example.c-o.uk", List.of("203.0.113.5")));
-        // Any probe hostname (identifiable by its "bh-wildcard-probe-" prefix, distinct from the
-        // real candidate batch above even though both happen to end in the same TLD) also resolves -
-        // the zone is wildcarded.
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname()))
-                .thenAnswer(inv -> {
-                    @SuppressWarnings("unchecked")
-                    var hostnames = (java.util.Collection<String>) inv.getArgument(0);
-                    String probeHostname = hostnames.iterator().next();
-                    return Map.of(probeHostname, List.of("203.0.113.99"));
-                });
+        dns.a("example.c-o.uk", "203.0.113.5");
+        // Any other name under c-o.uk - including the random wildcard probe - also resolves: the
+        // zone is wildcarded.
+        dns.wildcard("c-o.uk", "203.0.113.99");
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
@@ -82,9 +77,8 @@ class TyposquatCheckerTest {
     @Test
     void resolvingCandidateWhoseParentZoneIsNotWildcarded_notFlaggedAsArtifact() throws Exception {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        // The wildcard probe under "com" (raelsite.com's parent) resolves to nothing - com isn't wildcarded.
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
+        dns.a("raelsite.com", "198.51.100.7");
+        // The wildcard probe under "com" (raelsite.com's parent) is NXDOMAIN - com isn't wildcarded.
         when(whoisFetcher.fetch("raelsite.com")).thenThrow(new RuntimeException("no whois data"));
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
@@ -97,8 +91,7 @@ class TyposquatCheckerTest {
     @Test
     void genuineCandidate_screenshotsBothRealSiteAndCandidate_computesSimilarity() {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
+        dns.a("raelsite.com", "198.51.100.7");
         when(screenshotter.capture(ROOT_HOSTNAME)).thenReturn(ScreenshotSimilarityTest.pagePng(1));
         when(screenshotter.capture("raelsite.com")).thenReturn(ScreenshotSimilarityTest.pagePng(1));
 
@@ -117,7 +110,6 @@ class TyposquatCheckerTest {
     @Test
     void noGenuineCandidates_realSiteNeverScreenshotted_resultCarriesNullRealSiteScreenshot() {
         var candidate = new PermutationGenerator.Candidate("dead.com", "OMISSION");
-        when(dnsResolver.resolveAll(List.of("dead.com"))).thenReturn(Map.of());
 
         TyposquatChecker.CheckResult checkResult = checker.check(ROOT_HOSTNAME, List.of(candidate));
 
@@ -128,8 +120,7 @@ class TyposquatCheckerTest {
     @Test
     void realSiteScreenshotFails_candidateGetsNoSimilarityScore_stillNoWastedScreenshotCall() {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
+        dns.a("raelsite.com", "198.51.100.7");
         when(screenshotter.capture(ROOT_HOSTNAME)).thenReturn(null);
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
@@ -144,9 +135,7 @@ class TyposquatCheckerTest {
     void multipleGenuineCandidates_realSiteScreenshottedOnlyOnce() {
         var candidateA = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
         var candidateB = new PermutationGenerator.Candidate("rea1site.com", "HOMOGLYPH");
-        when(dnsResolver.resolveAll(List.of("raelsite.com", "rea1site.com")))
-                .thenReturn(Map.of("raelsite.com", List.of("198.51.100.7"), "rea1site.com", List.of("198.51.100.8")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
+        dns.a("raelsite.com", "198.51.100.7").a("rea1site.com", "198.51.100.8");
         when(screenshotter.capture(eq(ROOT_HOSTNAME))).thenReturn(solidPng(Color.GREEN));
         when(screenshotter.capture(eq("raelsite.com"))).thenReturn(solidPng(Color.RED));
         when(screenshotter.capture(eq("rea1site.com"))).thenReturn(solidPng(Color.GREEN));
@@ -159,7 +148,6 @@ class TyposquatCheckerTest {
     @Test
     void nonResolvingCandidate_neverProbedForWildcardOrScreenshotted() {
         var candidate = new PermutationGenerator.Candidate("dead.com", "OMISSION");
-        when(dnsResolver.resolveAll(List.of("dead.com"))).thenReturn(Map.of());
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
@@ -167,8 +155,8 @@ class TyposquatCheckerTest {
         assertThat(result.get(0).resolvedIps()).isEmpty();
         assertThat(result.get(0).wildcardArtifact()).isFalse();
         assertThat(result.get(0).screenshotPng()).isNull();
-        // Only one resolveAll call - the initial candidate batch. No second (probe) batch was ever needed.
-        verify(dnsResolver, times(1)).resolveAll(any());
+        // Only the candidate's own lookups - no wildcard probe batch was ever needed.
+        assertThat(dns.queries()).noneMatch(q -> q.startsWith("bh-wildcard-probe-"));
         verifyNoInteractions(screenshotter);
     }
 
@@ -176,16 +164,15 @@ class TyposquatCheckerTest {
     void emptyInput_returnsEmpty_neverCallsResolverOrScreenshotter() {
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of()).candidates();
         assertThat(result).isEmpty();
-        verifyNoInteractions(dnsResolver);
+        assertThat(dns.queries()).isEmpty();
         verifyNoInteractions(screenshotter);
     }
 
     @Test
     void genuineCandidateWithMxRecords_mxConfiguredTrue() {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
-        when(dnsResolver.resolveMxHosts(List.of("raelsite.com", ROOT_HOSTNAME))).thenReturn(Map.of("raelsite.com", List.of("mail.raelsite.com")));
+        dns.a("raelsite.com", "198.51.100.7");
+        dns.mx("raelsite.com", "mail.raelsite.com");
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
@@ -195,10 +182,8 @@ class TyposquatCheckerTest {
     @Test
     void genuineCandidateMailingIntoTheBrandsOwnMailServers_brandControlled() {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
-        when(dnsResolver.resolveMxHosts(List.of("raelsite.com", ROOT_HOSTNAME)))
-                .thenReturn(Map.of("raelsite.com", List.of("mx1." + ROOT_HOSTNAME), ROOT_HOSTNAME, List.of("mx1." + ROOT_HOSTNAME)));
+        dns.a("raelsite.com", "198.51.100.7");
+        dns.mx("raelsite.com", "mx1." + ROOT_HOSTNAME).mx(ROOT_HOSTNAME, "mx1." + ROOT_HOSTNAME);
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
@@ -208,8 +193,7 @@ class TyposquatCheckerTest {
     @Test
     void candidateOnTheSameGoogleWorkspaceMxAsTheBrand_notBrandControlled() {
         stubGenuine("raelsite.com");
-        when(dnsResolver.resolveMxHosts(List.of("raelsite.com", ROOT_HOSTNAME)))
-                .thenReturn(Map.of("raelsite.com", List.of("aspmx.l.google.com"), ROOT_HOSTNAME, List.of("aspmx.l.google.com")));
+        dns.mx("raelsite.com", "aspmx.l.google.com").mx(ROOT_HOSTNAME, "aspmx.l.google.com");
 
         var result = checker.check(ROOT_HOSTNAME, List.of(new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION")));
 
@@ -271,7 +255,7 @@ class TyposquatCheckerTest {
     @Test
     void localhostMx_notMailRouting() {
         stubGenuine("raelsite.com");
-        when(dnsResolver.resolveMxHosts(List.of("raelsite.com", ROOT_HOSTNAME))).thenReturn(Map.of("raelsite.com", List.of("localhost")));
+        dns.mx("raelsite.com", "localhost");
 
         var candidate = checker.check(ROOT_HOSTNAME, List.of(new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION")))
                 .candidates().get(0);
@@ -280,16 +264,13 @@ class TyposquatCheckerTest {
     }
 
     private void stubGenuine(String domain) {
-        when(dnsResolver.resolveAll(List.of(domain))).thenReturn(Map.of(domain, List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
+        dns.a(domain, "198.51.100.7");
     }
 
     @Test
     void genuineCandidateWithNoMxRecords_mxConfiguredFalse() {
         var candidate = new PermutationGenerator.Candidate("raelsite.com", "TRANSPOSITION");
-        when(dnsResolver.resolveAll(List.of("raelsite.com"))).thenReturn(Map.of("raelsite.com", List.of("198.51.100.7")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname())).thenReturn(Map.of());
-        when(dnsResolver.resolveMxHosts(List.of("raelsite.com", ROOT_HOSTNAME))).thenReturn(Map.of());
+        dns.a("raelsite.com", "198.51.100.7");
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
@@ -299,25 +280,89 @@ class TyposquatCheckerTest {
     @Test
     void wildcardArtifact_neverProbedForMx() {
         var candidate = new PermutationGenerator.Candidate("example.c-o.uk", "HYPHENATION");
-        when(dnsResolver.resolveAll(List.of("example.c-o.uk"))).thenReturn(Map.of("example.c-o.uk", List.of("203.0.113.5")));
-        when(dnsResolver.resolveAll(argThatContainsAWildcardProbeHostname()))
-                .thenAnswer(inv -> {
-                    @SuppressWarnings("unchecked")
-                    var hostnames = (java.util.Collection<String>) inv.getArgument(0);
-                    String probeHostname = hostnames.iterator().next();
-                    return Map.of(probeHostname, List.of("203.0.113.99"));
-                });
+        dns.a("example.c-o.uk", "203.0.113.5");
+        dns.wildcard("c-o.uk", "203.0.113.99");
 
         List<TyposquatChecker.CheckedCandidate> result = checker.check(ROOT_HOSTNAME, List.of(candidate)).candidates();
 
         assertThat(result.get(0).mxConfigured()).isFalse();
         verifyNoInteractions(whoisFetcher);
-        verify(dnsResolver, never()).resolveMxHosts(any());
+        assertThat(dns.queries()).noneMatch(q -> q.endsWith(" MX"));
     }
 
-    @SuppressWarnings("unchecked")
-    private static java.util.Collection<String> argThatContainsAWildcardProbeHostname() {
-        return org.mockito.ArgumentMatchers.argThat((java.util.Collection<String> arg) -> arg != null
-                && arg.stream().anyMatch(h -> h.startsWith("bh-wildcard-probe-")));
+
+    // ---- unknown is not unregistered: a lookup that got no answer settles nothing ---------------
+
+    private TyposquatChecker.CheckedCandidate checkOne(String domain) {
+        return checker.check(ROOT_HOSTNAME, List.of(new PermutationGenerator.Candidate(domain, "TRANSPOSITION")))
+                .candidates().get(0);
+    }
+
+    @Test
+    void candidateLookupFailed_registrationUnknown_noFinding_noFollowUpWork() {
+        dns.fail("raelsite.com");
+
+        var candidate = checkOne("raelsite.com");
+
+        assertThat(candidate.evaluation()).isEqualTo(TyposquatChecker.Evaluation.REGISTRATION_UNKNOWN);
+        assertThat(TyposquatDecisionLogic.decide(List.of(candidate))).isEmpty();
+        verifyNoInteractions(whoisFetcher);
+        verifyNoInteractions(screenshotter);
+    }
+
+    @Test
+    void definitivelyUnregisteredCandidate_isEvaluated_soItsOpenFindingResolves() {
+        var candidate = checkOne("dead.com");
+
+        assertThat(candidate.evaluation()).isEqualTo(TyposquatChecker.Evaluation.EVALUATED);
+        assertThat(candidate.resolvedIps()).isEmpty();
+    }
+
+    /**
+     * A resolving candidate whose parent's wildcard probe failed may be a wildcard artefact:
+     * reporting it as a registered lookalike would be the very false positive the probe exists to
+     * stop, so it is unknown - not registered, not unregistered.
+     */
+    @Test
+    void wildcardProbeFailed_resolvingCandidateIsNotReportedAsRegistered() {
+        dns.a("example.c-o.uk", "203.0.113.5").failUnder("c-o.uk");
+
+        var candidate = checker.check(ROOT_HOSTNAME, List.of(new PermutationGenerator.Candidate("example.c-o.uk", "HYPHENATION")))
+                .candidates().get(0);
+
+        assertThat(candidate.evaluation()).isEqualTo(TyposquatChecker.Evaluation.REGISTRATION_UNKNOWN);
+        assertThat(candidate.wildcardArtifact()).isFalse();
+        assertThat(TyposquatDecisionLogic.decide(List.of(candidate))).isEmpty();
+        verifyNoInteractions(whoisFetcher);
+    }
+
+    @Test
+    void candidateMxLookupFailed_classificationUnknown_noFinding() {
+        dns.a("raelsite.com", "198.51.100.7").fail("raelsite.com", org.xbill.DNS.Type.MX);
+
+        var candidate = checkOne("raelsite.com");
+
+        assertThat(candidate.evaluation()).isEqualTo(TyposquatChecker.Evaluation.CLASSIFICATION_UNKNOWN);
+        assertThat(TyposquatDecisionLogic.decide(List.of(candidate))).isEmpty();
+    }
+
+    /** Without the brand's own NS a defensive registration can't be told from a squatter's. */
+    @Test
+    void brandNsLookupFailed_everyGenuineCandidateIsClassificationUnknown() {
+        dns.a("raelsite.com", "198.51.100.7").fail(ROOT_HOSTNAME, org.xbill.DNS.Type.NS);
+
+        assertThat(checkOne("raelsite.com").evaluation()).isEqualTo(TyposquatChecker.Evaluation.CLASSIFICATION_UNKNOWN);
+    }
+
+    @Test
+    void genuineCandidateWithAllLookupsAnswered_isEvaluatedAndReported() {
+        dns.a("raelsite.com", "198.51.100.7");
+
+        var candidate = checkOne("raelsite.com");
+
+        assertThat(candidate.evaluation()).isEqualTo(TyposquatChecker.Evaluation.EVALUATED);
+        assertThat(TyposquatDecisionLogic.decide(List.of(candidate)))
+                .extracting(org.freedonia.bloodhound.common.findings.RawFinding::ruleId)
+                .contains("TYPOSQUAT_DOMAIN_REGISTERED");
     }
 }

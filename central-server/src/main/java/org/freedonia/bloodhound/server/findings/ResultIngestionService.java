@@ -1,8 +1,11 @@
 package org.freedonia.bloodhound.server.findings;
 
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.freedonia.bloodhound.server.scoring.RuleWeightRepository;
 import org.freedonia.bloodhound.server.target.TargetRepository;
 import org.slf4j.Logger;
@@ -50,6 +53,38 @@ public class ResultIngestionService {
             String scanScope,
             List<FindingPayload> reported,
             Set<String> coveredHosts) {
+        ingest(scanRunId, targetId, moduleType, scanScope, reported, coveredHosts, Set.of());
+    }
+
+    /**
+     * @param unevaluatedRuleIds rules the module could not evaluate this run - their open findings
+     *     are left OPEN instead of being resolved. See
+     *     {@link org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules}.
+     */
+    public void ingest(
+            UUID scanRunId,
+            UUID targetId,
+            String moduleType,
+            String scanScope,
+            List<FindingPayload> reported,
+            Set<String> coveredHosts,
+            Set<String> unevaluatedRuleIds) {
+        ingest(scanRunId, targetId, moduleType, scanScope, reported, coveredHosts, unevaluatedRuleIds, Map.of());
+    }
+
+    /**
+     * @param unevaluatedRulesByHost the per-host form of {@code unevaluatedRuleIds} - see
+     *     {@link org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules#BY_HOST_METADATA_KEY}
+     */
+    public void ingest(
+            UUID scanRunId,
+            UUID targetId,
+            String moduleType,
+            String scanScope,
+            List<FindingPayload> reported,
+            Set<String> coveredHosts,
+            Set<String> unevaluatedRuleIds,
+            Map<String, Set<String>> unevaluatedRulesByHost) {
         // A product/AppSec review found rules_catalog.enabled was completely inert - not
         // checked anywhere. Filtering here (before reconciliation, not after) means a disabled
         // rule's findings are never persisted at all, AND any of its findings already open from
@@ -72,8 +107,23 @@ public class ResultIngestionService {
         List<FindingPayload> allowed =
                 disabledRuleIds.isEmpty() ? reported : reported.stream().filter(f -> !disabledRuleIds.contains(f.ruleId())).toList();
 
+        // A disabled rule's open findings must still resolve (see above) even when the module
+        // happens to report it as unevaluated this run - disabling wins.
+        Set<String> protectedRuleIds = unevaluatedRuleIds.isEmpty() || disabledRuleIds.isEmpty()
+                ? unevaluatedRuleIds
+                : unevaluatedRuleIds.stream().filter(r -> !disabledRuleIds.contains(r)).collect(Collectors.toSet());
+        Map<String, Set<String>> protectedByHost = new HashMap<>();
+        unevaluatedRulesByHost.forEach((host, rules) -> {
+            Set<String> kept = rules.stream().filter(r -> !disabledRuleIds.contains(r)).collect(Collectors.toSet());
+            if (!kept.isEmpty()) {
+                protectedByHost.put(host, kept);
+            }
+        });
+
         List<OpenFindingKey> currentlyOpen = findingRepository.findOpenKeys(targetId, moduleType, scanScope);
-        ReconciliationPlan plan = FindingReconciler.reconcile(currentlyOpen, allowed, coveredHosts);
+        ReconciliationPlan plan = FindingReconciler.reconcile(
+                currentlyOpen, allowed, coveredHosts, protectedRuleIds, protectedByHost);
+        warnAboutCollisions(targetId, moduleType, plan.collisions());
 
         plan.toInsert().forEach(payload -> insertTolerant(scanRunId, targetId, moduleType, scanScope, payload));
         if (!plan.toTouch().isEmpty()) {
@@ -82,6 +132,33 @@ public class ResultIngestionService {
         if (!plan.toResolve().isEmpty()) {
             findingRepository.resolve(plan.toResolve());
         }
+    }
+
+    /** How many colliding keys one warning spells out; the count covers the rest. */
+    private static final int COLLISION_EXAMPLES = 5;
+
+    /**
+     * One WARN per ingest, never one per payload: a module that collides once per scanned host
+     * would otherwise flood the log. Silence is what let TECH_*, breach, bucket and botnet
+     * findings lose all but one finding per (rule, asset) for as long as they did.
+     */
+    private static void warnAboutCollisions(UUID targetId, String moduleType, List<FindingPayload> collisions) {
+        if (collisions.isEmpty()) {
+            return;
+        }
+        List<String> examples = collisions.stream()
+                .map(p -> p.ruleId() + " " + p.affectedAsset())
+                .distinct()
+                .limit(COLLISION_EXAMPLES)
+                .toList();
+        log.warn(
+                "dropped {} finding(s) from module={} target={} that shared the same (rule, asset) key with a "
+                        + "different finding in the same batch - the emitter needs a discriminator in "
+                        + "affected_asset; e.g. {}",
+                collisions.size(),
+                moduleType,
+                targetId,
+                examples);
     }
 
     /**

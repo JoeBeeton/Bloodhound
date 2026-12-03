@@ -1,7 +1,9 @@
 package org.freedonia.bloodhound.worker.modules.subdomain;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.IOException;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -36,13 +38,13 @@ class ExternalCliSubdomainSourceTest {
     void hangingProcess_isForceKilledWithinTheHardTimeout_ratherThanHangingForever() {
         long start = System.currentTimeMillis();
 
-        List<String> result = new HangingSource().discover("example.com");
+        // The timeout is a failure, not "this source found nothing": SubdomainEnumModule names
+        // the source as failed so its hostnames don't silently drop out of the run.
+        assertThatThrownBy(() -> new HangingSource().discover("example.com"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("timed out");
 
         long elapsedMs = System.currentTimeMillis() - start;
-        // The timeout path returns List.of() (this source found nothing), not the trickled
-        // output - matches the class's own "a failing source shouldn't fail the whole scan"
-        // philosophy.
-        assertThat(result).isEmpty();
         // Comfortably above the class's own 75s HARD_TIMEOUT_SECONDS for scheduling/CI jitter,
         // nowhere near "hangs forever" - before the fix, this test would never have completed.
         assertThat(elapsedMs).isLessThan(90_000);
@@ -70,8 +72,54 @@ class ExternalCliSubdomainSourceTest {
         }
     }
 
+    private static final class MissingBinarySource extends ExternalCliSubdomainSource {
+        @Override
+        protected List<String> command(String rootDomain) {
+            return List.of("/nonexistent/bloodhound-test-binary-that-does-not-exist");
+        }
+
+        @Override
+        protected List<String> parseOutput(String stdout, String rootDomain) {
+            throw new AssertionError("must not be called - the process never started");
+        }
+
+        @Override
+        public String sourceName() {
+            return "MISSING_TEST_SOURCE";
+        }
+    }
+
+    private static final class FailingExitSource extends ExternalCliSubdomainSource {
+        @Override
+        protected List<String> command(String rootDomain) {
+            return List.of("sh", "-c", "exit 3");
+        }
+
+        @Override
+        protected List<String> parseOutput(String stdout, String rootDomain) {
+            throw new AssertionError("must not be called - the tool failed with no output");
+        }
+
+        @Override
+        public String sourceName() {
+            return "FAILING_TEST_SOURCE";
+        }
+    }
+
     @Test
-    void isUnsafeToScan_shortCircuitsBeforeBuildingOrRunningTheCommand() {
+    void missingBinary_isAFailureNotAnEmptyResult() {
+        assertThatThrownBy(() -> new MissingBinarySource().discover("example.com")).isInstanceOf(IOException.class);
+    }
+
+    @Test
+    void nonZeroExitWithNoOutput_isAFailureNotAnEmptyResult() {
+        assertThatThrownBy(() -> new FailingExitSource().discover("example.com"))
+                .isInstanceOf(IOException.class)
+                .hasMessageContaining("exited 3");
+    }
+
+    @Test
+    void isUnsafeToScan_shortCircuitsBeforeBuildingOrRunningTheCommand() throws Exception {
         List<String> result = new UnsafeToScanSource().discover("example.com");
 
         assertThat(result).isEmpty();

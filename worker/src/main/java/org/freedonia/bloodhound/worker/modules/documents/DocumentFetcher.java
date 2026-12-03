@@ -8,6 +8,7 @@ import java.util.OptionalLong;
 import org.freedonia.bloodhound.common.net.SafeHttpGet;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
+import org.freedonia.bloodhound.worker.modules.common.OwnResponse;
 import org.freedonia.bloodhound.worker.ratelimit.HostnameRateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,6 +18,14 @@ import org.slf4j.LoggerFactory;
  * (to find document links - see {@link DocumentLinkDecisionLogic}), then one
  * bounded GET per discovered document. Genuinely passive - both are requests
  * any browser visiting the page would make.
+ *
+ * <p>Redirects: the homepage follows only same-host redirects ({@link OwnResponse#sameHost}),
+ * like HttpHeaderFetcher and TechFetcher - it used to follow any redirect and harvest document
+ * links from the destination page, so a host redirecting to another site had that site's
+ * documents reported under this target. A host that only redirects elsewhere yields no links
+ * (the destination is scanned itself when it is one of the target's hosts). A document download
+ * follows only redirects that stay in document scope
+ * ({@link DocumentLinkDecisionLogic#inScope(java.net.URI, String)}).
  */
 public class DocumentFetcher {
 
@@ -47,13 +56,20 @@ public class DocumentFetcher {
             .followRedirects(HttpClient.Redirect.NEVER)
             .build();
 
-    public String fetchHomepage(String hostname) throws ScanModuleException {
+    /**
+     * The host's own homepage: {@code url} is where its same-host chain ended (relative links
+     * resolve against it) and {@code html} is that response's capped body, or null when the host
+     * served no page of its own - its chain ended on a redirect, to another host or otherwise.
+     */
+    public record Homepage(String url, String html) {}
+
+    public Homepage fetchHomepage(String hostname) throws ScanModuleException {
         HostnameRateLimiter.shared().acquire(hostname);
         try {
-            return getString("https://" + hostname + "/");
+            return getHomepage("https://" + hostname + "/", hostname);
         } catch (Exception httpsFailure) {
             try {
-                return getString("http://" + hostname + "/");
+                return getHomepage("http://" + hostname + "/", hostname);
             } catch (Exception httpFailure) {
                 throw new ScanModuleException("failed to reach " + hostname + " over HTTPS or HTTP", httpFailure);
             }
@@ -66,18 +82,23 @@ public class DocumentFetcher {
      * fewer document gets checked, not a failed scan; the same
      * best-effort-enrichment contract as {@code TechFetcher#fetchWpJson}.
      */
-    public byte[] fetchDocument(String documentUrl) {
+    public byte[] fetchDocument(String documentUrl, String scannedHost) {
         HostnameRateLimiter.shared().acquire(java.net.URI.create(documentUrl).getHost());
         try {
-            SafeHttpGet.RedirectChainResult<InputStream> result = SafeHttpGet.getWithRedirectChainHeaders(
+            // In-scope redirects only (it used to follow any): a linked document that redirects to
+            // another organisation's host is not downloaded and reported under the target's URL.
+            SafeHttpGet.HopChain<InputStream> chain = SafeHttpGet.getFollowingOnly(
                     client, documentUrl, REQUEST_TIMEOUT, DOCUMENT_TOTAL_DEADLINE, USER_AGENT,
-                    HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS);
-            HttpResponse<InputStream> response = result.response();
+                    HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS,
+                    next -> DocumentLinkDecisionLogic.inScope(next, scannedHost));
+            HttpResponse<InputStream> response = chain.lastResponse();
             if (response.statusCode() != 200) {
+                response.body().close();
                 return null;
             }
             OptionalLong declaredLength = response.headers().firstValueAsLong("content-length");
             if (declaredLength.isPresent() && declaredLength.getAsLong() > MAX_DOCUMENT_BYTES) {
+                response.body().close();
                 return null;
             }
             try (InputStream is = response.body()) {
@@ -98,12 +119,17 @@ public class DocumentFetcher {
     // (attacker-influenceable by definition) could stream gigabytes within the request timeout
     // and exhaust the shared worker JVM's heap. fetchDocument above already avoids this for
     // binary downloads via readNBytes; this closes the same gap for the homepage HTML fetch.
-    private String getString(String url) throws Exception {
-        InputStream body =
-                SafeHttpGet.get(
-                                client, url, REQUEST_TIMEOUT, HOMEPAGE_TOTAL_DEADLINE, USER_AGENT,
-                                HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS)
-                        .body();
-        return SafeHttpGet.readCappedUtf8(body, HOMEPAGE_BODY_CHAR_CAP);
+    private Homepage getHomepage(String url, String hostname) throws Exception {
+        SafeHttpGet.HopChain<InputStream> chain = SafeHttpGet.getFollowingOnly(
+                client, url, REQUEST_TIMEOUT, HOMEPAGE_TOTAL_DEADLINE, USER_AGENT,
+                HttpResponse.BodyHandlers.ofInputStream(), MAX_REDIRECTS,
+                next -> OwnResponse.sameHost(next, hostname));
+        HttpResponse<InputStream> last = chain.lastResponse();
+        String finalUrl = chain.hops().get(chain.hops().size() - 1).uri().toString();
+        if (last.statusCode() >= 300 && last.statusCode() < 400) {
+            last.body().close();
+            return new Homepage(finalUrl, null);
+        }
+        return new Homepage(finalUrl, SafeHttpGet.readCappedUtf8(last.body(), HOMEPAGE_BODY_CHAR_CAP));
     }
 }

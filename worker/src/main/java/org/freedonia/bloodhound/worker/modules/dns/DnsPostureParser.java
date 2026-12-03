@@ -4,30 +4,72 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
 
-/** Pure interpretation of already-fetched DNS records into findings - no network calls, fully unit-testable. */
+/**
+ * Pure interpretation of already-fetched DNS records into findings - no network calls, fully unit-testable.
+ *
+ * <p>Every rule reads one or more inputs from {@link DnsRecords}, and any input can be UNKNOWN
+ * (see {@link DnsLookupCoverage}): the lookup behind it got no answer from any resolver. A rule
+ * whose input is UNKNOWN is skipped - it neither fires nor counts as "checked, fine" - and is
+ * listed in {@link Evaluation#unevaluatedRules()}. That second half matters as much as the
+ * first: central-server resolves every open finding a run does not re-report, so merely not
+ * firing would turn a real, open DNS_DMARC_MISSING into RESOLVED on a transient SERVFAIL and
+ * recreate it (with a new first-seen date) on the next run. DnsPostureModule reports the list,
+ * and reconciliation leaves those rules' open findings alone.
+ *
+ * <p>A rule can fire AND be unevaluated in the same run: two MX targets, one confirmed dangling
+ * and one whose lookup failed, report the first and protect any open finding on the second.
+ */
 public final class DnsPostureParser {
 
     private static final int SPF_MAX_LOOKUPS = 10;
 
+    /** Every rule computed from the apex TXT (SPF) record set. */
+    static final Set<String> SPF_RULES = Set.of(
+            "DNS_SPF_MISSING", "DNS_SPF_MULTIPLE_RECORDS", "DNS_SPF_TOO_PERMISSIVE", "DNS_SPF_MISSING_ALL_MECHANISM",
+            "DNS_SPF_LOOKUP_LIMIT_EXCEEDED", "DNS_SPF_PTR_MECHANISM_DEPRECATED", "DNS_SPF_INCLUDE_DANGLING");
+
+    /** Every rule computed from the _dmarc TXT record set. */
+    static final Set<String> DMARC_RULES = Set.of(
+            "DNS_DMARC_MISSING", "DNS_DMARC_POLICY_NONE", "EMAIL_DMARC_RUA_MISSING", "EMAIL_DMARC_PCT_BELOW_100",
+            "DNS_DMARC_SUBDOMAIN_POLICY_WEAKER");
+
     private DnsPostureParser() {}
 
+    /**
+     * @param unevaluatedRules rules this run could not evaluate because an input was UNKNOWN -
+     *     their open findings must be left as they are, not resolved
+     */
+    public record Evaluation(List<RawFinding> findings, Set<String> unevaluatedRules) {}
+
     public static List<RawFinding> parse(String hostname, DnsRecords records) {
+        return evaluate(hostname, records).findings();
+    }
+
+    public static Evaluation evaluate(String hostname, DnsRecords records) {
         List<RawFinding> findings = new ArrayList<>();
+        Set<String> unevaluated = new TreeSet<>();
+        DnsLookupCoverage coverage = records.coverage();
         String dmarcHost = "_dmarc." + hostname;
 
         List<String> spfRecords =
                 records.txtRecords().stream().filter(t -> t.toLowerCase().startsWith("v=spf1")).toList();
-        if (spfRecords.isEmpty()) {
-            findings.add(finding("DNS_SPF_MISSING", Severity.HIGH, hostname, Map.of()));
+        if (coverage.isUnknown(DnsCheck.SPF)) {
+            unevaluated.addAll(SPF_RULES);
+        } else if (spfRecords.isEmpty()) {
+            findings.add(finding("DNS_SPF_MISSING", Severity.HIGH, hostname, coverage.evidence(DnsCheck.SPF)));
         } else {
             // RFC 7208 4.5: more than one SPF-type TXT record makes the domain's SPF evaluate to
             // PermError regardless of what either record says - "broken", not merely "weak",
@@ -75,6 +117,10 @@ public final class DnsPostureParser {
                                 "lookupCountIsLowerBound", true)
                         : Map.of("lookupCount", records.spfLookupCount(), "limit", SPF_MAX_LOOKUPS);
                 findings.add(finding("DNS_SPF_LOOKUP_LIMIT_EXCEEDED", Severity.HIGH, hostname, evidence));
+            } else if (coverage.isUnknown(DnsCheck.SPF_WALK)) {
+                // Part of the include tree went unresolved: the count so far is within the limit,
+                // but the uncounted subtree could push it over.
+                unevaluated.add("DNS_SPF_LOOKUP_LIMIT_EXCEEDED");
             }
             if (records.spfUsesPtrMechanism()) {
                 // RFC 7208 5.5: "SHOULD NOT be used" - slow (a full reverse-then-forward DNS
@@ -82,6 +128,8 @@ public final class DnsPostureParser {
                 // entirely or treat its mere presence as an automatic fail, independent of the
                 // lookup-count limit DNS_SPF_LOOKUP_LIMIT_EXCEEDED already covers.
                 findings.add(finding("DNS_SPF_PTR_MECHANISM_DEPRECATED", Severity.LOW, hostname, Map.of()));
+            } else if (coverage.isUnknown(DnsCheck.SPF_WALK)) {
+                unevaluated.add("DNS_SPF_PTR_MECHANISM_DEPRECATED");
             }
         }
 
@@ -92,12 +140,17 @@ public final class DnsPostureParser {
                     danglingInclude,
                     Map.of("includeDomain", danglingInclude)));
         }
+        if (coverage.isUnknown(DnsCheck.SPF_INCLUDES)) {
+            unevaluated.add("DNS_SPF_INCLUDE_DANGLING");
+        }
 
-        Optional<String> dmarc = records.dmarcTxtRecords().stream()
-                .filter(t -> t.toLowerCase().startsWith("v=dmarc1"))
-                .findFirst();
-        if (dmarc.isEmpty()) {
-            findings.add(finding("DNS_DMARC_MISSING", Severity.HIGH, dmarcHost, Map.of()));
+        Optional<String> dmarc = firstDmarcRecord(records.dmarcTxtRecords());
+        if (coverage.isUnknown(DnsCheck.DMARC)) {
+            unevaluated.addAll(DMARC_RULES);
+        } else if (dmarc.isEmpty() && records.dmarcOrgDomain() != null) {
+            inheritedDmarcFindings(hostname, records, coverage, findings, unevaluated);
+        } else if (dmarc.isEmpty()) {
+            findings.add(finding("DNS_DMARC_MISSING", Severity.HIGH, dmarcHost, coverage.evidence(DnsCheck.DMARC)));
         } else {
             String v = dmarc.get().toLowerCase();
             // Independent of the p=none check below - a record can have p=reject and still have
@@ -144,34 +197,54 @@ public final class DnsPostureParser {
             }
         }
 
-        if (!records.caaPresent()) {
-            findings.add(finding("DNS_CAA_MISSING", Severity.LOW, hostname, Map.of()));
+        // CAA and DNSSEC are read at a parent of a sub-domain target (the nearest CAA RRset, the
+        // containing zone's apex - see DnsRecordFetcher/ZoneApexFinder). The finding stays keyed on
+        // the target hostname as before: a sub-domain target's open finding that is still true
+        // (nothing anywhere up the tree, an unsigned zone) keeps its key and first-seen date; the
+        // evidence says which names were actually checked.
+        if (coverage.isUnknown(DnsCheck.CAA)) {
+            unevaluated.add("DNS_CAA_MISSING");
+        } else if (!records.caaPresent()) {
+            Map<String, Object> evidence = new LinkedHashMap<>(coverage.evidence(DnsCheck.CAA));
+            if (records.caaNamesChecked().size() > 1) {
+                evidence.put("namesChecked", records.caaNamesChecked());
+            }
+            findings.add(finding("DNS_CAA_MISSING", Severity.LOW, hostname, Map.copyOf(evidence)));
         }
 
-        if (!records.dnskeyPresent()) {
+        if (coverage.isUnknown(DnsCheck.DNSKEY)) {
+            unevaluated.add("DNSSEC_NOT_ENABLED");
+        } else if (!records.dnskeyPresent()) {
             // Presence-only: full DNSSEC chain validation (RRSIG/DS matching
             // up the delegation chain) is out of scope for Phase 1.
-            findings.add(finding("DNSSEC_NOT_ENABLED", Severity.MEDIUM, hostname, Map.of()));
+            Map<String, Object> evidence = new LinkedHashMap<>(coverage.evidence(DnsCheck.DNSKEY));
+            if (records.zoneApex() != null && !records.zoneApex().equalsIgnoreCase(hostname)) {
+                evidence.put("zone", records.zoneApex());
+            }
+            findings.add(finding("DNSSEC_NOT_ENABLED", Severity.MEDIUM, hostname, Map.copyOf(evidence)));
         }
 
-        if (!records.mtaStsTxtPresent() || !records.mtaStsPolicyFilePresent()) {
-            findings.add(finding("EMAIL_MTA_STS_MISSING", Severity.MEDIUM, hostname, Map.of(
-                    "txtPresent", records.mtaStsTxtPresent(), "policyFilePresent", records.mtaStsPolicyFilePresent())));
+        mtaStsFinding(hostname, records, coverage, unevaluated).ifPresent(findings::add);
+
+        if (coverage.isUnknown(DnsCheck.TLS_RPT)) {
+            unevaluated.add("EMAIL_TLS_RPT_MISSING");
+        } else if (!records.tlsRptTxtPresent()) {
+            findings.add(finding("EMAIL_TLS_RPT_MISSING", Severity.LOW, hostname, coverage.evidence(DnsCheck.TLS_RPT)));
         }
 
-        if (!records.tlsRptTxtPresent()) {
-            findings.add(finding("EMAIL_TLS_RPT_MISSING", Severity.LOW, hostname, Map.of()));
-        }
-
-        if (!records.bimiTxtPresent()) {
+        if (coverage.isUnknown(DnsCheck.BIMI)) {
+            unevaluated.add("EMAIL_BIMI_ABSENT");
+        } else if (!records.bimiTxtPresent()) {
             // Positive/maturity signal, not a vulnerability - same framing as
             // EXPOSURE_SECURITY_TXT_PRESENT's absence-isn't-penalized stance,
             // except here the record itself would be the good news, so it's
             // the *absence* that's Info-level context, not a real gap.
-            findings.add(finding("EMAIL_BIMI_ABSENT", Severity.INFO, hostname, Map.of()));
+            findings.add(finding("EMAIL_BIMI_ABSENT", Severity.INFO, hostname, coverage.evidence(DnsCheck.BIMI)));
         }
 
-        if (records.dkimSelectorsFound().isEmpty()) {
+        if (records.dkimSelectorsFound().isEmpty() && coverage.isUnknown(DnsCheck.DKIM)) {
+            unevaluated.add("DNS_DKIM_NOT_DETECTED");
+        } else if (records.dkimSelectorsFound().isEmpty()) {
             // Best-effort only: a real DKIM setup using a selector name
             // outside the common-name probe list would produce a false
             // "not detected" here, same caveat every ASM tool has for this
@@ -179,6 +252,10 @@ public final class DnsPostureParser {
             findings.add(finding("DNS_DKIM_NOT_DETECTED", Severity.LOW, hostname, Map.of()));
         }
         findings.addAll(dkimWeakKeyFindings(hostname, records));
+        if (coverage.isUnknown(DnsCheck.DKIM)) {
+            // A selector whose lookup failed may be the one carrying a weak key with an open finding.
+            unevaluated.add("DNS_DKIM_WEAK_KEY");
+        }
 
         for (String danglingHost : records.danglingMxHosts()) {
             findings.add(finding(
@@ -187,7 +264,25 @@ public final class DnsPostureParser {
                     danglingHost,
                     Map.of("mxHost", danglingHost)));
         }
+        if (coverage.isUnknown(DnsCheck.MX) || coverage.isUnknown(DnsCheck.MX_TARGETS)) {
+            unevaluated.add("DNS_MX_TO_DANGLING_HOST");
+        }
 
+        // The two SOA rules and the wildcard rule are positive findings, not absence checks, but
+        // an UNKNOWN input still must not count as "checked, not present": that would resolve
+        // their open findings on a blip, to be recreated next run.
+        if (coverage.isUnknown(DnsCheck.SOA)) {
+            unevaluated.add("DNS_SOA_SERIAL_STALE");
+            unevaluated.add("DNS_SOA_RETRY_EXCEEDS_REFRESH");
+        }
+        if (coverage.isUnknown(DnsCheck.WILDCARD)) {
+            unevaluated.add("SUBDOMAIN_WILDCARD_DNS");
+        }
+
+        // The SOA is the containing zone's (read at its apex): for a sub-domain target the
+        // finding names the zone, which is what an operator has to edit. Same as before for an
+        // apex target. These never fired for sub-domain targets before, so no existing key moves.
+        String soaAsset = records.zoneApex() != null ? records.zoneApex() : hostname;
         if (records.soaSerial() != null) {
             LocalDate encoded = tryParseSoaSerialAsDate(records.soaSerial());
             if (encoded != null) {
@@ -196,7 +291,7 @@ public final class DnsPostureParser {
                     findings.add(finding(
                             "DNS_SOA_SERIAL_STALE",
                             Severity.LOW,
-                            hostname,
+                            soaAsset,
                             Map.of("serial", records.soaSerial(), "encodedDate", encoded.toString())));
                 }
             }
@@ -212,7 +307,7 @@ public final class DnsPostureParser {
             findings.add(finding(
                     "DNS_SOA_RETRY_EXCEEDS_REFRESH",
                     Severity.LOW,
-                    hostname,
+                    soaAsset,
                     Map.of("refreshSeconds", records.soaRefreshSeconds(), "retrySeconds", records.soaRetrySeconds())));
         }
 
@@ -233,7 +328,111 @@ public final class DnsPostureParser {
                     Map.of()));
         }
 
-        return findings;
+        return new Evaluation(List.copyOf(findings), Collections.unmodifiableSet(unevaluated));
+    }
+
+    /**
+     * Fires when either half of MTA-STS is definitively absent - the TXT record (from a resolver
+     * that answered) or the policy (see MtaStsPolicyCheck for what counts). When neither is
+     * definitively absent but one is UNKNOWN, the rule is unevaluated. Evidence says which half
+     * was missing and, for the policy, why.
+     */
+    private static Optional<RawFinding> mtaStsFinding(
+            String hostname, DnsRecords records, DnsLookupCoverage coverage, Set<String> unevaluated) {
+        boolean txtUnknown = coverage.isUnknown(DnsCheck.MTA_STS_TXT);
+        MtaStsPolicyCheck.Status policy;
+        if (coverage.isUnknown(DnsCheck.MTA_STS_POLICY)) {
+            policy = MtaStsPolicyCheck.Status.UNKNOWN;
+        } else if (records.mtaStsPolicy() != null) {
+            policy = records.mtaStsPolicy().status();
+        } else {
+            policy = records.mtaStsPolicyFilePresent() ? MtaStsPolicyCheck.Status.VALID : MtaStsPolicyCheck.Status.ABSENT;
+        }
+        boolean txtAbsent = !txtUnknown && !records.mtaStsTxtPresent();
+        boolean policyAbsent = policy == MtaStsPolicyCheck.Status.ABSENT;
+        if (!txtAbsent && !policyAbsent) {
+            if (txtUnknown || policy == MtaStsPolicyCheck.Status.UNKNOWN) {
+                unevaluated.add("EMAIL_MTA_STS_MISSING");
+            }
+            return Optional.empty();
+        }
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("txtPresent", txtUnknown ? "unknown" : records.mtaStsTxtPresent());
+        evidence.put(
+                "policyFilePresent",
+                policy == MtaStsPolicyCheck.Status.UNKNOWN ? "unknown" : policy == MtaStsPolicyCheck.Status.VALID);
+        if (records.mtaStsPolicy() != null) {
+            evidence.put("policyResult", records.mtaStsPolicy().reason());
+        }
+        return Optional.of(finding("EMAIL_MTA_STS_MISSING", Severity.MEDIUM, hostname, Map.copyOf(evidence)));
+    }
+
+    private static Optional<String> firstDmarcRecord(List<String> txt) {
+        return txt.stream().filter(t -> t.toLowerCase().startsWith("v=dmarc1")).findFirst();
+    }
+
+    /**
+     * A sub-domain target with no {@code _dmarc} record of its own: RFC 7489 6.6.3 has receivers
+     * apply the organizational domain's record, with its {@code sp=} tag (or {@code p=} when sp is
+     * absent - 6.3) as the policy for this name. This used to be a HIGH DNS_DMARC_MISSING on any
+     * sub-domain target, however strict the org's policy.
+     *
+     * <ul>
+     *   <li>Org lookup failed: every DMARC rule is unevaluated (we cannot tell "inherits a policy"
+     *       from "has none").
+     *   <li>No record at either name: DNS_DMARC_MISSING, keyed on {@code _dmarc.<target>} exactly as
+     *       before (an existing open finding keeps its key), evidence showing both lookups.
+     *   <li>Inherited record: judged as the policy this name actually gets. DNS_DMARC_POLICY_NONE
+     *       when the effective subdomain policy (sp, else p) is none; EMAIL_DMARC_RUA_MISSING and
+     *       EMAIL_DMARC_PCT_BELOW_100 as for an own record, since rua/pct govern this name's mail
+     *       too. DNS_DMARC_SUBDOMAIN_POLICY_WEAKER is not raised here: it describes the org record's
+     *       own sp-vs-p carve-out (reported against the org domain when that is a target), and for
+     *       this name the carve-out simply <em>is</em> its policy - the weak case is already
+     *       DNS_DMARC_POLICY_NONE, and quarantine still enforces. These findings use the asset
+     *       {@code _dmarc.<org domain>} - the record someone has to edit - and say in evidence which
+     *       target inherited it and which tag applied.
+     * </ul>
+     */
+    private static void inheritedDmarcFindings(
+            String hostname, DnsRecords records, DnsLookupCoverage coverage, List<RawFinding> findings,
+            Set<String> unevaluated) {
+        if (coverage.isUnknown(DnsCheck.DMARC_ORG)) {
+            unevaluated.addAll(DMARC_RULES);
+            return;
+        }
+        String orgDmarcHost = "_dmarc." + records.dmarcOrgDomain();
+        Optional<String> orgRecord = firstDmarcRecord(records.orgDmarcTxtRecords());
+        if (orgRecord.isEmpty()) {
+            Map<String, Object> evidence = new LinkedHashMap<>(coverage.evidence(DnsCheck.DMARC));
+            evidence.put("organizationalDomain", records.dmarcOrgDomain());
+            evidence.put("organizationalDomainLookup", coverage.evidence(DnsCheck.DMARC_ORG));
+            findings.add(finding("DNS_DMARC_MISSING", Severity.HIGH, "_dmarc." + hostname, Map.copyOf(evidence)));
+            return;
+        }
+        String record = orgRecord.get();
+        String v = record.toLowerCase();
+        String sp = tagValue(v, "sp");
+        boolean spApplies = dmarcPolicyStrength(sp) != null;
+        String effective = spApplies ? sp : tagValue(v, "p");
+        Map<String, Object> base = new LinkedHashMap<>();
+        base.put("record", record);
+        base.put("policySource", orgDmarcHost);
+        base.put("inheritedBy", hostname);
+        if ("none".equals(effective)) {
+            Map<String, Object> evidence = new LinkedHashMap<>(base);
+            evidence.put("appliedTag", spApplies ? "sp" : "p");
+            evidence.put("effectivePolicy", effective);
+            findings.add(finding("DNS_DMARC_POLICY_NONE", Severity.MEDIUM, orgDmarcHost, Map.copyOf(evidence)));
+        }
+        if (!v.contains("rua=")) {
+            findings.add(finding("EMAIL_DMARC_RUA_MISSING", Severity.LOW, orgDmarcHost, Map.copyOf(base)));
+        }
+        Integer pct = parsePct(v);
+        if (pct != null && pct < 100) {
+            Map<String, Object> evidence = new LinkedHashMap<>(base);
+            evidence.put("pct", pct);
+            findings.add(finding("EMAIL_DMARC_PCT_BELOW_100", Severity.LOW, orgDmarcHost, Map.copyOf(evidence)));
+        }
     }
 
     private static boolean hasAllOrRedirectMechanism(String spfRecordLowercase) {

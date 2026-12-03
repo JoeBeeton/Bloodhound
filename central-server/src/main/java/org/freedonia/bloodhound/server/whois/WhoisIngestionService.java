@@ -57,7 +57,10 @@ public class WhoisIngestionService {
                     "WHOIS",
                     "Domain registrar changed",
                     "The registrar on record for this domain changed since the previous WHOIS/RDAP observation.",
-                    hostname,
+                    // The registrable domain the worker actually looked up (it differs from the
+                    // target hostname for a sub-domain target), so this matches the asset of the
+                    // worker's own WHOIS_* findings. Older workers omit it: the hostname then.
+                    Optional.ofNullable(stringOrNull(rawMetadata.get("queriedDomain"))).orElse(hostname),
                     Map.of("previousRegistrar", previous.get().registrar(), "currentRegistrar", registrar)));
         }
 

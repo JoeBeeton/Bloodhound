@@ -23,6 +23,9 @@ import org.freedonia.bloodhound.common.findings.Severity;
  */
 public final class AppStoreDecisionLogic {
 
+    /** The one rule this module emits. */
+    public static final String RULE_ID = "BRAND_IMPERSONATING_APP_DETECTED";
+
     private AppStoreDecisionLogic() {}
 
     public static List<RawFinding> decide(String hostname, String brandTerm, List<AppResult> results) {
@@ -53,7 +56,7 @@ public final class AppStoreDecisionLogic {
             }
             String storeLabel = "GOOGLE_PLAY".equals(result.store()) ? "Google Play" : "the Apple App Store";
             findings.add(new RawFinding(
-                    "BRAND_IMPERSONATING_APP_DETECTED",
+                    RULE_ID,
                     Severity.MEDIUM,
                     Category.BRAND,
                     "App on " + storeLabel + " uses this brand's name: " + result.title(),
