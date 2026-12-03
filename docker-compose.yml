@@ -161,6 +161,9 @@ services:
       start_period: 30s
     restart: unless-stopped
     environment:
+      # Set only from the key's presence, so the HIBP key itself never reaches central-server -
+      # see ScanRunService#breachCorrelationEnabled. Empty when HIBP_API_KEY is unset.
+      BLOODHOUND_BREACH_CORRELATION_ENABLED: ${HIBP_API_KEY:+true}
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/${POSTGRES_DB}
       SPRING_DATASOURCE_USERNAME: ${POSTGRES_USER}
       SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD}

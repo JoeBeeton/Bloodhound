@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -95,6 +96,7 @@ class ScanRunServiceTest {
         // regular Tier 1 checks (DNS posture, headers, TLS, WHOIS, breach correlation, etc.)
         // entirely - "deep" should mean "everything a regular scan does, plus more," never less.
         stub(List.of("api.acme.com"));
+        service.setBreachCorrelationEnabled("true");
 
         service.createDeepScan(targetId, triggeredByUserId);
 
@@ -115,6 +117,49 @@ class ScanRunServiceTest {
         // EXPOSURE_CHECKS is intentionally not Tier 1 any more (see ScanRunService's own comment)
         // - it's covered by hostFanoutModules_dispatchOncePerHost_rootPlusEverySubdomain instead,
         // dispatched once per host like the other Tier 2 modules, not once per run.
+    }
+
+    @Test
+    void breachCorrelation_notQueued_whenNoHibpKeyConfigured() {
+        stub(List.of());
+
+        service.createDeepScan(targetId, triggeredByUserId);
+
+        verify(scanJobRepository, never()).insert(eq(runId), eq(targetId), eq("BREACH_CORRELATION"), any(String.class));
+        verify(scanJobRepository, times(1)).insert(eq(runId), eq(targetId), eq("DNS_POSTURE"), any(String.class));
+    }
+
+    @Test
+    void breachCorrelation_notQueued_forCompetitorTarget_evenWithKey() {
+        // HIBP only returns data for domains verified as yours - never for a competitor.
+        ScanRun run = new ScanRun(runId, targetId, "SCHEDULED", null, Instant.now(), null, "RUNNING");
+        when(scanRunRepository.insert(targetId, "SCHEDULED", null)).thenReturn(run);
+        Target competitor = new Target(
+                targetId, UUID.randomUUID(), "rival.com", "COMPETITOR", "UNAUTHORIZED", 86400, Instant.now(), true, Instant.now(), null);
+        when(targetRepository.findById(targetId)).thenReturn(Optional.of(competitor));
+        when(subdomainRepository.findHostnamesForFanout(eq(targetId), any(Integer.class))).thenReturn(List.of());
+        service.setBreachCorrelationEnabled("true");
+
+        service.createTriggeredScan(targetId, "SCHEDULED");
+
+        verify(scanJobRepository, never()).insert(eq(runId), eq(targetId), eq("BREACH_CORRELATION"), any(String.class));
+        verify(scanJobRepository, times(1)).insert(eq(runId), eq(targetId), eq("WHOIS"), any(String.class));
+    }
+
+    @Test
+    void scheduledDeepScan_recordsSchedulerTrigger_withNoUser() {
+        ScanRun run = new ScanRun(runId, targetId, "SCHEDULED", null, Instant.now(), null, "RUNNING");
+        when(scanRunRepository.insert(targetId, "SCHEDULED", null)).thenReturn(run);
+        Target target = new Target(
+                targetId, UUID.randomUUID(), "acme.com", "OWN", "AUTHORIZED", 86400, Instant.now(), true, Instant.now(), null);
+        when(targetRepository.findById(targetId)).thenReturn(Optional.of(target));
+        when(subdomainRepository.findHostnamesForFanout(eq(targetId), any(Integer.class))).thenReturn(List.of());
+        when(bucketBruteForceCheckRepository.findRecentlyCheckedKeys(eq(targetId), any(Instant.class))).thenReturn(Set.of());
+
+        service.createDeepScan(targetId, "SCHEDULED", null);
+
+        verify(scanRunRepository).insert(targetId, "SCHEDULED", null);
+        verify(scanJobRepository, times(1)).insert(eq(runId), eq(targetId), eq("ZAP_ACTIVE_SCAN"), any(String.class));
     }
 
     @Test
