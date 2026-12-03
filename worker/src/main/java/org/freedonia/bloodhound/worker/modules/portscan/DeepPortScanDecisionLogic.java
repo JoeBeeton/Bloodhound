@@ -273,15 +273,9 @@ public final class DeepPortScanDecisionLogic {
     }
 
     /**
-     * A plausible SSH algorithm name (RFC 4251 6: printable US-ASCII, at most 64 characters), narrowed
-     * to the characters real names use. The list is server-supplied; anything else is dropped.
-     */
-    private static final java.util.regex.Pattern SSH_ALGORITHM_NAME =
-            java.util.regex.Pattern.compile("[A-Za-z0-9@._+-]{1,64}");
-
-    /**
      * The server's kex list from DeepPortScanModule's "ssh-kex" output with invalid names dropped,
-     * or empty when it was not captured or no valid name remains.
+     * or empty when it was not captured or no valid name remains. Zgrab2JsonParser already drops
+     * invalid names; this re-check is defence in depth, since scriptOutputs is a plain string map.
      */
     static List<String> sshKexAlgorithms(Map<String, String> scriptOutputs) {
         String value = scriptOutputs.get("ssh-kex");
@@ -290,7 +284,7 @@ public final class DeepPortScanDecisionLogic {
         }
         return java.util.Arrays.stream(value.split(","))
                 .map(String::trim)
-                .filter(name -> SSH_ALGORITHM_NAME.matcher(name).matches())
+                .filter(name -> Zgrab2JsonParser.SSH_ALGORITHM_NAME.matcher(name).matches())
                 .toList();
     }
 
