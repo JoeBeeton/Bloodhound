@@ -187,7 +187,7 @@ describe("ComparePage URL-persisted selection", () => {
     expect(capturedUrl).not.toContain("mode=");
   });
 
-  it("the leaderboard shows each target's post-quantum readiness side by side", async () => {
+  it("the leaderboard shows each target's and portfolio's post-quantum readiness side by side", async () => {
     const latest = {
       id: "s1",
       scanRunId: "run-1",
@@ -200,7 +200,7 @@ describe("ComparePage URL-persisted selection", () => {
       tier1Grade: "B",
       tier1CategoryScores: null,
     };
-    const series = (targetId: string, hostname: string, targetType: string, percent: number | null, checked: number | null) => ({
+    const series = (targetId: string, hostname: string, targetType: string, percent: number | null, checked: number) => ({
       targetId,
       hostname,
       targetType,
@@ -216,9 +216,12 @@ describe("ComparePage URL-persisted selection", () => {
           series("t1", "own.example.com", "OWN", 67, 3),
           series("t2", "rival.example.com", "COMPETITOR", null, 0),
           series("t3", "flaky.example.com", "COMPETITOR", null, 2),
-          series("p1", "Main portfolio", "PORTFOLIO", null, null),
+          // Pooled over its members' hosts by the server: 10 of 13 assessed, 2 UNKNOWN.
+          series("p1", "Main portfolio", "PORTFOLIO", 77, 15),
+          series("p2", "Empty portfolio", "PORTFOLIO", null, 0),
         ]);
-      if (u.includes("/portfolios")) return jsonResponse([portfolio("p1", "Main portfolio", [])]);
+      if (u.includes("/portfolios"))
+        return jsonResponse([portfolio("p1", "Main portfolio", []), portfolio("p2", "Empty portfolio", [])]);
       return jsonResponse([
         target("t1", "own.example.com", "OWN"),
         target("t2", "rival.example.com", "COMPETITOR"),
@@ -237,5 +240,9 @@ describe("ComparePage URL-persisted selection", () => {
     expect(row("flaky.example.com")).toHaveTextContent("—");
     expect(row("flaky.example.com")).not.toHaveTextContent("0%");
     expect(row("flaky.example.com")).toHaveTextContent("(2 hosts)");
+    // A portfolio renders exactly like a target.
+    expect(row("Main portfolio")).toHaveTextContent("77%");
+    expect(row("Main portfolio")).toHaveTextContent("(15 hosts)");
+    expect(row("Empty portfolio")).toHaveTextContent("Not scanned");
   });
 });

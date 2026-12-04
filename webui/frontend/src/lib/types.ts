@@ -380,10 +380,14 @@ export interface CompareSeries {
   targetType: TargetType | "PORTFOLIO";
   points: TrendPoint[];
   latest: ScoreSnapshot | null;
-  /** Same number as the target's PostQuantumReadiness.readinessPercent - null when no host was assessed, or for a portfolio. */
+  /**
+   * Same number as the target's PostQuantumReadiness.readinessPercent - null when no host was
+   * assessed. For a portfolio, the same rule over its member targets' pooled hosts (host-weighted,
+   * each hostname once).
+   */
   postQuantumReadinessPercent: number | null;
-  /** Hosts checked in the readiness window (UNKNOWN included) - null for a portfolio. */
-  postQuantumCheckedHosts: number | null;
+  /** Hosts checked in the readiness window (UNKNOWN included); 0 when none - "Not scanned". */
+  postQuantumCheckedHosts: number;
 }
 
 export interface SeverityChange {

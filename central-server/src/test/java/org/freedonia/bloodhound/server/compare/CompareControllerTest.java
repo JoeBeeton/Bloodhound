@@ -187,12 +187,58 @@ class CompareControllerTest {
         assertThat(result.get(0).postQuantumCheckedHosts()).isEqualTo(7);
         assertThat(result.get(1).postQuantumReadinessPercent()).isNull();
         assertThat(result.get(1).postQuantumCheckedHosts()).isZero();
+        // The portfolio has no recent rows: the same "not scanned" state as a target.
         assertThat(result.get(2).postQuantumReadinessPercent()).isNull();
-        assertThat(result.get(2).postQuantumCheckedHosts()).isNull();
+        assertThat(result.get(2).postQuantumCheckedHosts()).isZero();
         verify(postQuantumStatusRepository).countByStatusForTargets(
                 eq(List.of(ready, notScanned)),
                 argThat(cutoff -> !cutoff.isAfter(before.minus(14, ChronoUnit.DAYS).plusSeconds(5))
                         && !cutoff.isBefore(before.minus(14, ChronoUnit.DAYS).minusSeconds(5))));
+    }
+
+    @Test
+    void postQuantumReadiness_perPortfolio_pooledHostCounts_oneQueryForAllPortfolios() {
+        UUID pooled = UUID.randomUUID();
+        UUID notScanned = UUID.randomUUID();
+        when(portfolioRepository.findByIdAndOrganization(pooled, orgId)).thenReturn(Optional.of(portfolio(pooled)));
+        when(portfolioRepository.findByIdAndOrganization(notScanned, orgId))
+                .thenReturn(Optional.of(portfolio(notScanned)));
+        when(portfolioService.computeBlendedHistory(any(), any(), any())).thenReturn(List.of());
+        // Members at 1 of 3 and 9 of 10 ready, pooled by the query into one set of host counts,
+        // plus 2 UNKNOWN hosts.
+        when(postQuantumStatusRepository.countByStatusForPortfolios(eq(orgId), eq(List.of(pooled, notScanned)), any()))
+                .thenReturn(Map.of(pooled, Map.of("SUPPORTED", 10, "NOT_SUPPORTED", 2, "NO_TLS13", 1, "UNKNOWN", 2)));
+
+        Instant before = Instant.now();
+        var result = controller.compare(null, List.of(pooled, notScanned), "all", principal);
+
+        // 10 / 13 = 77%, host-weighted - not the 62% average of 33% and 90%. UNKNOWN is counted
+        // as checked but not in the percentage, as for a target.
+        assertThat(result.get(0).postQuantumReadinessPercent()).isEqualTo(77);
+        assertThat(result.get(0).postQuantumCheckedHosts()).isEqualTo(15);
+        assertThat(result.get(1).postQuantumReadinessPercent()).isNull();
+        assertThat(result.get(1).postQuantumCheckedHosts()).isZero();
+        verify(postQuantumStatusRepository).countByStatusForPortfolios(
+                eq(orgId),
+                eq(List.of(pooled, notScanned)),
+                argThat(cutoff -> !cutoff.isAfter(before.minus(14, ChronoUnit.DAYS).plusSeconds(5))
+                        && !cutoff.isBefore(before.minus(14, ChronoUnit.DAYS).minusSeconds(5))));
+        verify(postQuantumStatusRepository, org.mockito.Mockito.times(1)).countByStatusForPortfolios(any(), any(), any());
+        // Members are read by the query itself, never looked up one by one for this.
+        verify(targetRepository, never()).findByPortfolio(any());
+    }
+
+    @Test
+    void portfolioInAnotherOrg_notFound_neverQueriesPostQuantumStatus() {
+        UUID own = UUID.randomUUID();
+        UUID foreign = UUID.randomUUID();
+        when(portfolioRepository.findByIdAndOrganization(own, orgId)).thenReturn(Optional.of(portfolio(own)));
+        when(portfolioRepository.findByIdAndOrganization(foreign, orgId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> controller.compare(null, List.of(own, foreign), "all", principal))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode().value()).isEqualTo(404));
+        verify(postQuantumStatusRepository, never()).countByStatusForPortfolios(any(), any(), any());
     }
 
     @Test

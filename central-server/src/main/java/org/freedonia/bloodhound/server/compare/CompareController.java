@@ -109,16 +109,26 @@ public class CompareController {
                         PostQuantumReadiness.Counts.from(postQuantum.getOrDefault(target.id(), Map.of()))))
                 .toList();
 
-        List<CompareSeries> portfolioSeries = effectivePortfolioIds.stream()
+        List<Portfolio> portfolios = effectivePortfolioIds.stream()
                 .map(id -> portfolioRepository
                         .findByIdAndOrganization(id, principal.organizationId())
                         .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND)))
+                .toList();
+        // One grouped query for every selected portfolio, pooling its members' hosts - only
+        // portfolios confirmed to be in the caller's organization just above, and the query itself
+        // only reads that organization's targets.
+        Map<UUID, Map<String, Integer>> portfolioPostQuantum = postQuantumStatusRepository.countByStatusForPortfolios(
+                principal.organizationId(),
+                portfolios.stream().map(Portfolio::id).distinct().toList(),
+                PostQuantumReadiness.cutoff(to));
+        List<CompareSeries> portfolioSeries = portfolios.stream()
                 .map(portfolio -> CompareSeries.ofPortfolio(
                         portfolio,
                         portfolioService.computeBlendedHistory(portfolio, from, to).stream()
                                 .map(TrendPoint::of)
                                 .toList(),
-                        portfolioService.computeBlendedLatest(portfolio)))
+                        portfolioService.computeBlendedLatest(portfolio),
+                        PostQuantumReadiness.Counts.from(portfolioPostQuantum.getOrDefault(portfolio.id(), Map.of()))))
                 .toList();
 
         return Stream.concat(targetSeries.stream(), portfolioSeries.stream()).toList();

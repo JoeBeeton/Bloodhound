@@ -42,13 +42,13 @@ function buildRows(series: CompareSeries[], mode: CompareScoreMode): Row[] {
     .sort((a, b) => b.score - a.score);
 }
 
-/** The target's post-quantum readiness percentage plus how many hosts it rests on; a dash for a portfolio. */
+/**
+ * The post-quantum readiness percentage plus how many hosts it rests on - for a portfolio, over
+ * its member targets' pooled hosts.
+ */
 function PostQuantumCell({ series }: { series: CompareSeries }) {
   const checked = series.postQuantumCheckedHosts;
-  if (checked === null || checked === undefined) {
-    return <span className="font-mono text-xs text-slate-500">—</span>;
-  }
-  if (checked === 0) {
+  if (!checked) {
     return <span className="font-mono text-xs text-slate-500">Not scanned</span>;
   }
   const percent = series.postQuantumReadinessPercent ?? null;

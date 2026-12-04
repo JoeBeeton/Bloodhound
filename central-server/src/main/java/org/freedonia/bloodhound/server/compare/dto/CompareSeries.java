@@ -21,7 +21,10 @@ import org.freedonia.bloodhound.server.target.Target;
  *
  * <p>{@code postQuantumReadinessPercent}/{@code postQuantumCheckedHosts}: the same numbers as the
  * target's post-quantum readiness view (see PostQuantumReadiness), over hosts checked in its
- * window. The percentage is null when no host was assessed; both are null for a portfolio.
+ * window. For a portfolio they are computed the same way over the pooled hosts of its member
+ * targets (each hostname once - see PostQuantumStatusRepository#countByStatusForPortfolios), so
+ * the percentage is host-weighted, not an average of the members' percentages. The percentage is
+ * null when no host was assessed; the host count includes UNKNOWN hosts.
  */
 public record CompareSeries(
         UUID targetId,
@@ -44,7 +47,18 @@ public record CompareSeries(
                 postQuantum.total());
     }
 
-    public static CompareSeries ofPortfolio(Portfolio portfolio, List<TrendPoint> points, ScoreSnapshotSummary latest) {
-        return new CompareSeries(portfolio.id(), portfolio.name(), "PORTFOLIO", points, latest, null, null);
+    public static CompareSeries ofPortfolio(
+            Portfolio portfolio,
+            List<TrendPoint> points,
+            ScoreSnapshotSummary latest,
+            PostQuantumReadiness.Counts postQuantum) {
+        return new CompareSeries(
+                portfolio.id(),
+                portfolio.name(),
+                "PORTFOLIO",
+                points,
+                latest,
+                postQuantum.readinessPercent(),
+                postQuantum.total());
     }
 }

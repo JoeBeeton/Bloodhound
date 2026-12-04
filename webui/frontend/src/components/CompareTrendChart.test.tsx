@@ -33,7 +33,7 @@ function series(hostname: string, targetType: TargetType, history: ScoreSnapshot
     })),
     latest: history.length > 0 ? history[history.length - 1] : null,
     postQuantumReadinessPercent: null,
-    postQuantumCheckedHosts: null,
+    postQuantumCheckedHosts: 0,
   };
 }
 

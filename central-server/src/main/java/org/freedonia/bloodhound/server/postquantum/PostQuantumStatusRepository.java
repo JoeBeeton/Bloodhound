@@ -98,4 +98,51 @@ public class PostQuantumStatusRepository {
                 args.toArray());
         return result;
     }
+
+    /**
+     * Status -> host count per portfolio (the Compare page's portfolio series), pooling the hosts of
+     * every member target in one grouped query, keyed by portfolio id; a portfolio with no recent
+     * rows is absent.
+     *
+     * <p>Only targets in {@code organizationId} whose portfolio_id is one of {@code portfolioIds}
+     * are read. The caller passes portfolio ids it has already confirmed belong to that
+     * organization; the organization filter on targets is a second check, so a target that somehow
+     * points at a portfolio of another organization can never contribute.
+     *
+     * <p>A hostname is counted once per portfolio, from its most recent row: targets are unique per
+     * organization by hostname only, so one member can be a subdomain of another (example.com and
+     * shop.example.com), and both targets' scans store rows for shop.example.com and anything
+     * under it. Rows older than {@code since} are dropped before that choice, as in
+     * {@link #countByStatusForTargets}.
+     */
+    public Map<UUID, Map<String, Integer>> countByStatusForPortfolios(
+            UUID organizationId, List<UUID> portfolioIds, Instant since) {
+        if (portfolioIds.isEmpty()) {
+            return Map.of();
+        }
+        String placeholders = portfolioIds.stream().map(id -> "?").collect(Collectors.joining(","));
+        List<Object> args = new ArrayList<>();
+        args.add(organizationId);
+        args.addAll(portfolioIds);
+        args.add(Timestamp.from(since));
+        Map<UUID, Map<String, Integer>> result = new HashMap<>();
+        jdbc.query(
+                """
+                SELECT portfolio_id, status, count(*) AS n FROM (
+                    SELECT DISTINCT ON (t.portfolio_id, s.hostname) t.portfolio_id, s.status
+                    FROM tls_post_quantum_status s
+                    JOIN targets t ON t.id = s.target_id
+                    WHERE t.organization_id = ? AND t.portfolio_id IN (%s) AND s.checked_at >= ?
+                    ORDER BY t.portfolio_id, s.hostname, s.checked_at DESC, s.target_id
+                ) latest
+                GROUP BY portfolio_id, status
+                """
+                        .formatted(placeholders),
+                rs -> {
+                    result.computeIfAbsent(UUID.fromString(rs.getString("portfolio_id")), id -> new HashMap<>())
+                            .put(rs.getString("status"), rs.getInt("n"));
+                },
+                args.toArray());
+        return result;
+    }
 }
