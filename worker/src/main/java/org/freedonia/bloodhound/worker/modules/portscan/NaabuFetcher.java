@@ -62,38 +62,56 @@ import org.freedonia.bloodhound.worker.modules.SensitiveEnvironment;
  *       in another" results. (Ports printed twice are naabu's live line plus its end-of-run
  *       summary; the parser deduplicates.)</li>
  *   <li>In connect mode naabu's concurrency IS {@code -rate} (one in-flight dial per rate slot;
- *       {@code -c} plays no part), so throughput against a dropping host is rate / timeout:
- *       600 / 1.5s = 400 probes/s, a 65535-port pass in ~165s (measured 168-169s, three runs,
- *       identical port lists each time).</li>
+ *       {@code -c} plays no part), so throughput against a dropping host is rate / timeout.</li>
  *   <li>File descriptors are not a limit: the container's soft nofile is 1024, but the Go
  *       runtime raises naabu's own soft limit to the hard limit (524288) at start-up.</li>
- *   <li>Conntrack is the shared limit. Every probe of a dropped port leaves a SYN_SENT entry for
- *       120s in the VPN namespace's table (nf_conntrack_max 262144, shared with the other two
- *       workers and every other scanner there); when it fills, the namespace drops new
- *       connections of every kind. At 400 probes/s one scan holds ~50k entries (measured
- *       +52k); three concurrent deep scans stay well inside the table. This, not speed, is why
- *       the rate is not higher.</li>
- *   <li>1.5s per probe leaves room for one kernel SYN retransmission (initial RTO 1s) over the
- *       VPN, and {@code -retries 2} runs a second full pass (naabu counts passes, not extra
- *       attempts: {@code -retries 1} is a single pass) that re-probes every port not yet found
- *       open - accuracy over speed, ~330s per family.</li>
+ *   <li><b>The shared VPN tunnel is the binding limit.</b> All three workers (and ZAP, nuclei and
+ *       the rest) leave through one WireGuard tunnel. With three full-range scans at rate 600
+ *       running at once, the tunnel stopped delivering any inbound packets for ~2.5 minutes
+ *       (tun0 RX counters frozen while TX kept climbing) until gluetun's healthcheck restarted
+ *       it; probes sent in that window got no answer and counted as closed, so the scans that
+ *       finished "cleanly" had silently missed open ports (measured: one run found only port 22
+ *       of 22/80/443). Production logs show the same restarts at times when three deep scans
+ *       overlapped, matching the full-range run that reported 0 ports for a host with 443 open.
+ *       Conntrack was not the cause (peak ~176k of 262144). A single scan at rate 600, and three
+ *       concurrent scans at rate 200 (600/s combined), never stalled the tunnel: three
+ *       concurrent rate-200 scans each found every open port, with no healthcheck restart. So
+ *       the per-scan rate is 200, so that three workers together stay at the level measured
+ *       safe: 200 / 1.5s = ~133 probes/s, a 65535-port pass in ~495s (measured).</li>
+ *   <li>One pass ({@code -retries 1}; naabu counts passes, not extra attempts). 1.5s per probe
+ *       leaves room for one kernel SYN retransmission (initial RTO 1s), and a second pass would
+ *       double an already eight-minute scan; the loss a second pass might paper over - the
+ *       tunnel or the target dropping everything for a while - is instead detected by
+ *       DeepPortScanModule's independent curated-port cross-check, which fails the job.</li>
  * </ul>
  */
 public class NaabuFetcher {
 
     static final String PORT_RANGE = "1-65535";
     static final int PROBE_TIMEOUT_MS = 1500;
-    static final int RATE = 600;
-    static final int PASSES = 2;
+    static final int RATE = 200;
+    static final int PASSES = 1;
 
     /**
-     * Per address family. Two passes against a filtered host take ~330s (see the class doc);
-     * this allows twice that for contention on the shared VPN exit. A run that still has not
-     * finished fails the job rather than reporting a partial range. DeepPortScanModule's
+     * Open ports after which naabu stops probing an address ({@code -port-threshold}): some
+     * edges (proxy and DDoS-protection fronts) complete a TCP handshake on every port - one
+     * production address answered on 65,528 of 65,535. Past a few hundred, "open" no longer
+     * describes listening services, and probing the rest only floods a third party's edge for
+     * another five minutes. 512 is far above any real host's TCP service count (the largest real
+     * surfaces seen in production are a handful to a few dozen ports) and far below the
+     * accept-everything case, so it separates the two cleanly. naabu probes in random order, so
+     * on such an address the threshold is reached within the first second or two.
+     */
+    static final int OPEN_PORT_THRESHOLD = 512;
+
+    /**
+     * Per address family. One pass against a filtered host takes ~495s (see the class doc);
+     * this allows ~1.8 times that for contention on the shared VPN exit. A run that still has
+     * not finished fails the job rather than reporting a partial range. DeepPortScanModule's
      * worstCaseSeconds() checks this, for two families plus identification, against the
      * PORT_SCAN_DEEP job deadline.
      */
-    static final long HARD_TIMEOUT_SECONDS = 720;
+    static final long HARD_TIMEOUT_SECONDS = 900;
 
     /** After stdout closes, how long the process gets to exit before it counts as a failure. */
     private static final long EXIT_WAIT_SECONDS = 10;
@@ -152,7 +170,8 @@ public class NaabuFetcher {
                 // Explicit unit - a bare number is seconds, see the class doc.
                 "-timeout", PROBE_TIMEOUT_MS + "ms",
                 "-retries", String.valueOf(PASSES),
-                "-rate", String.valueOf(RATE));
+                "-rate", String.valueOf(RATE),
+                "-port-threshold", String.valueOf(OPEN_PORT_THRESHOLD));
     }
 
     /**

@@ -38,6 +38,7 @@ class NaabuFetcherTest {
         assertThat(command).containsSubsequence("-p", "1-65535");
         assertThat(command).containsSubsequence("-scan-type", "c");
         assertThat(command).contains("-no-stdin", "-Pn", "-json", "-silent", "-no-color", "-duc");
+        assertThat(command).containsSubsequence("-port-threshold", String.valueOf(NaabuFetcher.OPEN_PORT_THRESHOLD));
     }
 
     /**

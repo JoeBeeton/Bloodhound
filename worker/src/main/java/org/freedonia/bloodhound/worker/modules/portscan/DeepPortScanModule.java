@@ -9,6 +9,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -19,6 +20,7 @@ import org.freedonia.bloodhound.common.scanmodule.ScanContext;
 import org.freedonia.bloodhound.common.scanmodule.ScanModule;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
 import org.freedonia.bloodhound.common.scanmodule.ScanTier;
+import org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules;
 import org.freedonia.bloodhound.worker.modules.common.DualStackResolver;
 import org.freedonia.bloodhound.worker.modules.common.PayloadSubdomains;
 import org.slf4j.Logger;
@@ -76,10 +78,10 @@ public class DeepPortScanModule implements ScanModule {
      * PER_PORT_TIMEOUT_SECONDS each on IDENTIFY_POOL_SIZE threads. A host that accepts a TCP
      * connection on every port (some firewalls and tarpits do) would otherwise queue 65535 of
      * them and run into the job deadline; past this many ports the rest are reported open
-     * without identification (counted in the job metadata). Worst case: 128 / 8 * 20s, about 5.5
+     * without identification (counted in the job metadata). Worst case: 64 / 8 * 20s, under 3
      * minutes per family - see {@link #worstCaseSeconds()} for the whole-job budget.
      */
-    static final int MAX_PORTS_TO_IDENTIFY = 128;
+    static final int MAX_PORTS_TO_IDENTIFY = 64;
 
     /** The most address families one host is scanned over (one IPv4 and one IPv6 address). */
     static final int MAX_FAMILIES = 2;
@@ -93,20 +95,34 @@ public class DeepPortScanModule implements ScanModule {
     static long worstCaseSeconds() {
         long identifySeconds = (long) Math.ceil((double) MAX_PORTS_TO_IDENTIFY / IDENTIFY_POOL_SIZE)
                 * PER_PORT_TIMEOUT_SECONDS;
-        return MAX_FAMILIES * (NaabuFetcher.HARD_TIMEOUT_SECONDS + identifySeconds);
+        // Two curated probes per family: 36 ports on 20 threads with a 2s connect timeout each,
+        // a few seconds in practice; 30s each is a generous ceiling.
+        long curatedProbeSeconds = 2 * 30;
+        return MAX_FAMILIES * (curatedProbeSeconds + NaabuFetcher.HARD_TIMEOUT_SECONDS + identifySeconds);
     }
 
     private final NaabuFetcher naabuFetcher;
     private final RouteChecker routeChecker;
+    private final CuratedPortProbe curatedProbe;
     private final Zgrab2Fetcher zgrab2Fetcher = new Zgrab2Fetcher();
 
     public DeepPortScanModule() {
-        this(new NaabuFetcher(), DeepPortScanModule::hasRouteTo);
+        this(new NaabuFetcher(), DeepPortScanModule::hasRouteTo, new TcpConnectPortScanner()::scanAddress);
     }
 
-    DeepPortScanModule(NaabuFetcher naabuFetcher, RouteChecker routeChecker) {
+    DeepPortScanModule(NaabuFetcher naabuFetcher, RouteChecker routeChecker, CuratedPortProbe curatedProbe) {
         this.naabuFetcher = naabuFetcher;
         this.routeChecker = routeChecker;
+        this.curatedProbe = curatedProbe;
+    }
+
+    /**
+     * The light scan's curated common ports ({@link TcpConnectPortScanner#CURATED_PORTS}),
+     * connect-probed one by one with an ordinary 2s timeout - an independent cross-check on
+     * naabu, see {@link #scanFamily}.
+     */
+    interface CuratedPortProbe {
+        List<Integer> openPorts(InetAddress address);
     }
 
     @Override
@@ -133,6 +149,13 @@ public class DeepPortScanModule implements ScanModule {
         if (scan.portsNotIdentified() > 0) {
             metadata.put("portsNotIdentified", scan.portsNotIdentified());
         }
+        if (!scan.acceptAllOpenPortsSeen().isEmpty()) {
+            metadata.put("addressFamiliesAcceptingEveryPort", List.copyOf(scan.acceptAllOpenPortsSeen().keySet()));
+            // The per-port rules were not evaluated on this host: leave its open per-port findings
+            // alone rather than resolving them because the noise was not reported.
+            metadata.put(
+                    UnevaluatedRules.BY_HOST_METADATA_KEY, Map.of(host, DeepPortScanDecisionLogic.PER_PORT_RULES));
+        }
         return new ModuleResult(scan.findings(), metadata);
     }
 
@@ -140,7 +163,8 @@ public class DeepPortScanModule implements ScanModule {
             List<RawFinding> findings,
             List<String> familiesScanned,
             List<String> familiesWithoutRoute,
-            int portsNotIdentified) {}
+            int portsNotIdentified,
+            Map<String, Integer> acceptAllOpenPortsSeen) {}
 
     /**
      * Runs the full naabu-discovery + zgrab2-identification pipeline once
@@ -162,6 +186,7 @@ public class DeepPortScanModule implements ScanModule {
         List<PortDetail> allDetails = new ArrayList<>();
         List<String> scanned = new ArrayList<>();
         List<String> withoutRoute = new ArrayList<>();
+        Map<String, Integer> acceptAll = new LinkedHashMap<>();
         int notIdentified = 0;
         for (Map.Entry<String, InetAddress> entry : DualStackResolver.resolveOnePerFamily(hostname).entrySet()) {
             String family = entry.getKey();
@@ -171,9 +196,15 @@ public class DeepPortScanModule implements ScanModule {
                 withoutRoute.add(family);
                 continue;
             }
+            List<Integer> openPorts = scanFamily(hostname, family, address);
+            scanned.add(family);
+            if (openPorts.size() >= NaabuFetcher.OPEN_PORT_THRESHOLD) {
+                // No identification and no per-port findings from this address - see
+                // NaabuFetcher.OPEN_PORT_THRESHOLD and DeepPortScanDecisionLogic's summary text.
+                acceptAll.put(family, openPorts.size());
+                continue;
+            }
             String ip = address.getHostAddress();
-            List<Integer> openPorts = naabuFetcher.scanOpenPorts(address);
-            log.info("naabu found {} open TCP port(s) on {} ({})", openPorts.size(), hostname, family);
             List<Integer> toIdentify = openPorts.size() > MAX_PORTS_TO_IDENTIFY
                     ? openPorts.subList(0, MAX_PORTS_TO_IDENTIFY)
                     : openPorts;
@@ -182,16 +213,64 @@ public class DeepPortScanModule implements ScanModule {
                 allDetails.add(new PortDetail(port, null, null, null, Map.of(), family));
                 notIdentified++;
             }
-            scanned.add(family);
         }
         if (scanned.isEmpty()) {
             throw new ScanModuleException("no route from this worker to any address of " + hostname + " (families: "
                     + String.join(", ", withoutRoute) + ") - port surface not evaluated");
         }
         DeepPortScanDecisionLogic.ScanCoverage coverage = new DeepPortScanDecisionLogic.ScanCoverage(
-                NaabuFetcher.PORT_RANGE, scanned, withoutRoute, "tcp-connect");
+                NaabuFetcher.PORT_RANGE, scanned, withoutRoute, "tcp-connect", acceptAll);
         return new HostScan(
-                DeepPortScanDecisionLogic.decide(hostname, allDetails, coverage), scanned, withoutRoute, notIdentified);
+                DeepPortScanDecisionLogic.decide(hostname, allDetails, coverage),
+                scanned,
+                withoutRoute,
+                notIdentified,
+                acceptAll);
+    }
+
+    /**
+     * naabu's full-range result for one address, cross-checked. The curated common ports are
+     * connect-probed independently, one by one with an ordinary timeout, immediately before and
+     * immediately after the naabu run. A full-range scan is only as good as every one of its
+     * ~130k probes, and probes can be lost without naabu knowing: packet loss at the shared VPN
+     * exit, or a target edge that starts dropping one source after a burst of new connections. In
+     * production a full-range run reported zero open ports for an address that had 443 open (a
+     * targeted probe found it minutes later) - and a clean zero is worse than a failure, because
+     * it resolves open findings. So the result is refused, failing the job (findings neither
+     * resolved nor refreshed; the job's normal retries rerun it later, when the loss may have
+     * passed), when:
+     * <ul>
+     *   <li>either probe found a port open that naabu did not report - naabu demonstrably lost
+     *       probes, so its silence about the other ~65,500 ports means nothing either; or</li>
+     *   <li>a port open in the first probe was not open in the second - the address stopped
+     *       answering during the scan (e.g. the source was rate-limited or blocked).</li>
+     * </ul>
+     * An immediate rerun at a lower rate was considered and rejected: a second full pass doubles a
+     * five-minute job, and if the cause is the target throttling this source, rescanning it at once
+     * is the worst time to try. Not applied to an accept-everything address, where both probes
+     * find every curated port open and naabu stops early by design.
+     */
+    private List<Integer> scanFamily(String hostname, String family, InetAddress address) throws ScanModuleException {
+        Set<Integer> before = new TreeSet<>(curatedProbe.openPorts(address));
+        List<Integer> naabuPorts = naabuFetcher.scanOpenPorts(address);
+        Set<Integer> after = new TreeSet<>(curatedProbe.openPorts(address));
+        log.info("naabu found {} open TCP port(s) on {} ({}); curated probe before {} after {}",
+                naabuPorts.size(), hostname, family, before, after);
+        if (naabuPorts.size() >= NaabuFetcher.OPEN_PORT_THRESHOLD) {
+            return naabuPorts;
+        }
+        Set<Integer> missed = new TreeSet<>(before);
+        missed.addAll(after);
+        missed.removeAll(naabuPorts);
+        Set<Integer> vanished = new TreeSet<>(before);
+        vanished.removeAll(after);
+        if (!missed.isEmpty() || !vanished.isEmpty()) {
+            throw new ScanModuleException("full-range scan of " + hostname + " (" + family + ") is not trustworthy: "
+                    + (missed.isEmpty() ? "" : "naabu missed port(s) " + missed + " that a direct connect probe found open; ")
+                    + (vanished.isEmpty() ? "" : "port(s) " + vanished + " open before the scan stopped answering during it; ")
+                    + "probes were lost (VPN exit or target-side rate limiting) - port surface not evaluated");
+        }
+        return naabuPorts;
     }
 
     /** Whether the kernel has a route to an address - see {@link #hasRouteTo}. */

@@ -447,4 +447,24 @@ class DeepPortScanDecisionLogicTest {
                 .contains("TCP ports 1-65535 over IPv4 found 1 open port(s)")
                 .contains("IPv6 was not scanned");
     }
+
+    @Test
+    void acceptEverythingFamily_summaryOnlyWithEnumeratedFamilyStillListed() {
+        var coverage = new DeepPortScanDecisionLogic.ScanCoverage(
+                "1-65535", List.of("IPv4", "IPv6"), List.of(), "tcp-connect", Map.of("IPv4", 530));
+
+        List<RawFinding> findings = DeepPortScanDecisionLogic.decide("example.com", List.of(port(443, "IPv6")), coverage);
+
+        RawFinding summary = findings.stream()
+                .filter(f -> f.ruleId().equals("NETWORK_FULL_PORT_SURFACE"))
+                .findFirst()
+                .orElseThrow();
+        assertThat(summary.evidence())
+                .containsEntry("portSurfaceEnumerable", false)
+                .containsEntry("ports", List.of(443))
+                .containsEntry("acceptsConnectionsOnEveryPort", List.of("IPv4"));
+        assertThat(summary.description())
+                .contains("Over IPv4 this host accepted a TCP connection on 530 ports")
+                .contains("Over IPv6, TCP ports 1-65535 were scanned and 1 found open.");
+    }
 }

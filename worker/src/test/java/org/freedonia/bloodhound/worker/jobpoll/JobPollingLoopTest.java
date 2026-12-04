@@ -170,6 +170,37 @@ class JobPollingLoopTest {
                 && "DNS_SPF_MISSING".equals(rr.findings().get(0).ruleId())));
     }
 
+    /** A refused result (central-server answered 5xx) is reported as a failure, not left to the lease reaper. */
+    @Test
+    void resultRejectedByCentralServer_reportsFailureInsteadOfWaitingForTheLease() {
+        ScanModule module = fakeModule("PORT_SCAN_DEEP", ctx -> new ModuleResult(List.of(), Map.of()));
+        stubClaimReturns(List.of(claimedJob("PORT_SCAN_DEEP")));
+        when(reportResponseSpec.toBodilessEntity())
+                .thenThrow(org.springframework.web.client.HttpServerErrorException.create(
+                        org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR, "Internal Server Error",
+                        org.springframework.http.HttpHeaders.EMPTY, new byte[0], null))
+                .thenReturn(ResponseEntity.ok().build());
+
+        loop(module).poll();
+
+        verify(preBodySpec).body(argThat((Object arg) -> arg instanceof ResultRequest));
+        verify(preBodySpec).body(argThat((Object arg) -> arg instanceof FailRequest fr
+                && fr.errorDetail().contains("central-server rejected the result (HTTP 500)")));
+    }
+
+    /** An I/O error may have lost only the reply - the result could have landed - so no failure is claimed. */
+    @Test
+    void resultPostIoError_doesNotReportFailure() {
+        ScanModule module = fakeModule("PORT_SCAN_DEEP", ctx -> new ModuleResult(List.of(), Map.of()));
+        stubClaimReturns(List.of(claimedJob("PORT_SCAN_DEEP")));
+        when(reportResponseSpec.toBodilessEntity())
+                .thenThrow(new org.springframework.web.client.ResourceAccessException("read timed out"));
+
+        loop(module).poll();
+
+        verify(preBodySpec, never()).body(argThat((Object arg) -> arg instanceof FailRequest));
+    }
+
     @Test
     void moduleThrowsScanModuleException_reportsFailureWithMessage_stillStopsHeartbeat() {
         ScanModule module = fakeModule("DNS_POSTURE", ctx -> {

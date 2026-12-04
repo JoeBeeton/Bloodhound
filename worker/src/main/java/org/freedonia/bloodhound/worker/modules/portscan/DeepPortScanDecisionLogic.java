@@ -50,20 +50,47 @@ public final class DeepPortScanDecisionLogic {
      * entry actually got a positive ID, if either did.
      */
     /**
+     * Every rule this class can emit for an individual port (everything but the
+     * NETWORK_FULL_PORT_SURFACE summary). DeepPortScanModule lists these as unevaluated for a host
+     * whose address accepts connections on every port, so the noise neither creates nor resolves
+     * per-port findings there.
+     */
+    public static final List<String> PER_PORT_RULES = List.of(
+            "NETWORK_PROMISCUOUS_PORT_RESPONSE",
+            "PORT_UNEXPECTED_OPEN_ADMIN_SERVICE",
+            "PORT_OPEN_UNENCRYPTED_MGMT",
+            "NETWORK_SMB_NETBIOS_EXPOSED",
+            "NETWORK_SMB_NETBIOS_PORT_OPEN_UNCONFIRMED",
+            "NETWORK_MEMCACHED_EXPOSED",
+            "NETWORK_CLEARTEXT_MAIL_PROTOCOL_EXPOSED",
+            "NETWORK_ANONYMOUS_FTP",
+            "NETWORK_SSH_WEAK_ALGORITHM_SUPPORTED",
+            "NETWORK_SSH_NO_POST_QUANTUM_KEY_EXCHANGE");
+
+    /**
      * What a deep scan actually covered, stated in NETWORK_FULL_PORT_SURFACE's evidence so the
      * finding never claims more than was scanned: which TCP ports, over which address families,
      * by what method - and which resolved families were not scanned at all (e.g. no IPv6 route
-     * from the worker).
+     * from the worker). {@code acceptAllOpenPortsSeen} names the families whose address accepted
+     * a connection on so many ports that the scan was stopped (see NaabuFetcher's
+     * OPEN_PORT_THRESHOLD), with how many it had seen open by then: their ports are not in the
+     * per-port list and their port surface is reported as not enumerable.
      */
     public record ScanCoverage(
             String portRange,
             List<String> addressFamiliesScanned,
             List<String> addressFamiliesNotScanned,
-            String method) {
+            String method,
+            Map<String, Integer> acceptAllOpenPortsSeen) {
 
         public ScanCoverage {
             addressFamiliesScanned = List.copyOf(addressFamiliesScanned);
             addressFamiliesNotScanned = List.copyOf(addressFamiliesNotScanned);
+            acceptAllOpenPortsSeen = java.util.Collections.unmodifiableMap(new TreeMap<>(acceptAllOpenPortsSeen));
+        }
+
+        public ScanCoverage(String portRange, List<String> scanned, List<String> notScanned, String method) {
+            this(portRange, scanned, notScanned, method, Map.of());
         }
 
         /** Test convenience: the full range over IPv4 only, nothing skipped. */
@@ -247,26 +274,7 @@ public final class DeepPortScanDecisionLogic {
         }
 
         List<Integer> allOpenPortIds = new ArrayList<>(byPort.keySet());
-        Map<String, Object> surfaceEvidence = new LinkedHashMap<>();
-        surfaceEvidence.put("openPortCount", allOpenPortIds.size());
-        surfaceEvidence.put("ports", allOpenPortIds);
-        surfaceEvidence.put("portRangeScanned", coverage.portRange());
-        surfaceEvidence.put("addressFamiliesScanned", coverage.addressFamiliesScanned());
-        surfaceEvidence.put("addressFamiliesNotScanned", coverage.addressFamiliesNotScanned());
-        surfaceEvidence.put("scanMethod", coverage.method());
-        String notScanned = coverage.addressFamiliesNotScanned().isEmpty()
-                ? ""
-                : " " + String.join("/", coverage.addressFamiliesNotScanned()) + " was not scanned.";
-        findings.add(new RawFinding(
-                "NETWORK_FULL_PORT_SURFACE",
-                Severity.INFO,
-                Category.NETWORK,
-                "Full-range port scan summary",
-                "A deep scan of TCP ports " + coverage.portRange() + " over "
-                        + String.join(" and ", coverage.addressFamiliesScanned()) + " found " + allOpenPortIds.size()
-                        + " open port(s)." + notScanned,
-                hostname,
-                surfaceEvidence));
+        findings.add(surfaceFinding(hostname, allOpenPortIds, coverage));
 
         return findings;
     }
@@ -375,6 +383,61 @@ public final class DeepPortScanDecisionLogic {
                         + "downgraded by an attacker) can still use it, regardless of what a modern client "
                         + "would normally pick.",
                 hostname + ":" + portId,
+                evidence);
+    }
+
+    private static RawFinding surfaceFinding(String hostname, List<Integer> listedPorts, ScanCoverage coverage) {
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        boolean acceptAll = !coverage.acceptAllOpenPortsSeen().isEmpty();
+        evidence.put("openPortCount", listedPorts.size());
+        evidence.put("ports", listedPorts);
+        evidence.put("portRangeScanned", coverage.portRange());
+        evidence.put("addressFamiliesScanned", coverage.addressFamiliesScanned());
+        evidence.put("addressFamiliesNotScanned", coverage.addressFamiliesNotScanned());
+        evidence.put("scanMethod", coverage.method());
+        evidence.put("portSurfaceEnumerable", !acceptAll);
+        String notScanned = coverage.addressFamiliesNotScanned().isEmpty()
+                ? ""
+                : " " + String.join("/", coverage.addressFamiliesNotScanned()) + " was not scanned.";
+        if (!acceptAll) {
+            return new RawFinding(
+                    "NETWORK_FULL_PORT_SURFACE",
+                    Severity.INFO,
+                    Category.NETWORK,
+                    "Full-range port scan summary",
+                    "A deep scan of TCP ports " + coverage.portRange() + " over "
+                            + String.join(" and ", coverage.addressFamiliesScanned()) + " found " + listedPorts.size()
+                            + " open port(s)." + notScanned,
+                    hostname,
+                    evidence);
+        }
+        evidence.put("acceptsConnectionsOnEveryPort", coverage.acceptAllOpenPortsSeen().keySet().stream().toList());
+        evidence.put("openPortsSeenBeforeScanStopped", coverage.acceptAllOpenPortsSeen());
+        List<String> enumerated = coverage.addressFamiliesScanned().stream()
+                .filter(f -> !coverage.acceptAllOpenPortsSeen().containsKey(f))
+                .toList();
+        StringBuilder description = new StringBuilder();
+        coverage.acceptAllOpenPortsSeen().forEach((family, seen) -> description
+                .append("Over ")
+                .append(family)
+                .append(" this host accepted a TCP connection on ")
+                .append(seen)
+                .append(" ports before the scan was stopped, which is how a proxy or DDoS-protection front "
+                        + "behaves when it completes every handshake itself. Its real port surface cannot be "
+                        + "enumerated by a connect scan, so no per-port findings are reported for it. "));
+        if (!enumerated.isEmpty()) {
+            description.append("Over ").append(String.join(" and ", enumerated)).append(", TCP ports ")
+                    .append(coverage.portRange()).append(" were scanned and ").append(listedPorts.size())
+                    .append(" found open.");
+        }
+        description.append(notScanned);
+        return new RawFinding(
+                "NETWORK_FULL_PORT_SURFACE",
+                Severity.INFO,
+                Category.NETWORK,
+                "Port surface could not be enumerated",
+                description.toString().strip(),
+                hostname,
                 evidence);
     }
 }

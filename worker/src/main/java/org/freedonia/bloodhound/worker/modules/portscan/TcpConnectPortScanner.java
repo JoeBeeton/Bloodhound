@@ -72,7 +72,12 @@ public class TcpConnectPortScanner {
         return new ScanResult(openPortsByFamily, protocolConfirmedPorts);
     }
 
-    private List<Integer> scanAddress(InetAddress address) {
+    /**
+     * The open ports among {@link #CURATED_PORTS} on one address: a plain, short-timeout connect
+     * per port. Also used by DeepPortScanModule as an independent cross-check on naabu's
+     * full-range result.
+     */
+    List<Integer> scanAddress(InetAddress address) {
         ExecutorService pool = Executors.newFixedThreadPool(Math.min(POOL_SIZE, CURATED_PORTS.size()));
         try {
             List<Future<Integer>> futures = new ArrayList<>();

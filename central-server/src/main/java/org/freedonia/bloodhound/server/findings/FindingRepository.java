@@ -112,12 +112,23 @@ public class FindingRepository {
         return byTarget;
     }
 
+    /**
+     * Inserts an OPEN finding unless one with the same (target, rule, asset) is already OPEN -
+     * idx_findings_target_rule_asset_open allows only one. That row may belong to another module:
+     * reconciliation only looks at the reporting module's own open findings, and some rule ids
+     * are shared on purpose (PORT_SCAN_LIGHT and PORT_SCAN_DEEP both emit
+     * NETWORK_PROMISCUOUS_PORT_RESPONSE and the per-port admin/mgmt rules for the same asset).
+     * Without ON CONFLICT the unique violation aborted the whole result transaction - catching it
+     * in Java cannot help, the transaction is already dead - and every attempt of the job failed
+     * with a 500 (seen live for PORT_SCAN_DEEP). The existing row is left as its owner wrote it.
+     */
     public void insert(UUID scanRunId, UUID targetId, String moduleType, String scanScope, FindingPayload payload) {
         String displayId = nextDisplayId(targetId);
         jdbc.update(
                 "INSERT INTO findings (id, display_id, scan_run_id, target_id, module_type, rule_id, severity, category, "
                         + "title, description, evidence, affected_asset, first_detected_scan_run_id, scan_scope) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?)",
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?) "
+                        + "ON CONFLICT (target_id, rule_id, affected_asset) WHERE status = 'OPEN' DO NOTHING",
                 UUID.randomUUID(),
                 displayId,
                 scanRunId,

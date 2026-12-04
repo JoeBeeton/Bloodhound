@@ -26,6 +26,7 @@ import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 /**
  * Claims jobs from central-server, dispatches each to the ScanModule
@@ -399,6 +400,19 @@ public class JobPollingLoop {
                     .retrieve()
                     .toBodilessEntity();
             log.info("job {} complete, {} finding(s) reported", job.id(), findings.size());
+        } catch (RestClientResponseException e) {
+            // central-server answered and refused the result. Its result handling is one
+            // transaction, so nothing was ingested and the job is still ours: say so now, rather
+            // than leaving it to sit until the lease expires and is reaped with no reason and no
+            // log (seen live: a duplicate-key error on ingestion turned every attempt of a
+            // PORT_SCAN_DEEP job into "lease expired without heartbeat/result" minutes later).
+            // Not done for I/O errors, where the result may have landed and only the reply was lost.
+            log.error("central-server rejected the result for job {}: {}", job.id(), e.getMessage());
+            reportFailure(
+                    job,
+                    "central-server rejected the result (HTTP " + e.getStatusCode().value() + ") - nothing was ingested",
+                    logLines,
+                    false);
         } catch (Exception e) {
             log.error("failed to report result for job {}: {}", job.id(), e.getMessage());
         }
