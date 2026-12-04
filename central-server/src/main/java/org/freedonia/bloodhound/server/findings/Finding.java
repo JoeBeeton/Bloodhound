@@ -23,6 +23,8 @@ public record Finding(
         Instant createdAt,
         Instant updatedAt,
         /** Free-text note recorded alongside a DISMISSED/ACCEPTED_RISK transition - see
-         * V118__finding_status_reason.sql. Null for an OPEN/RESOLVED finding, or a dismissed/
-         * accepted-risk one where the caller didn't supply one. */
+         * V118__finding_status_reason.sql - or set by the server on a RESOLVED finding it closed
+         * for a stated cause ({@link DeadHostFindings#STATUS_REASON}). Null for an OPEN finding,
+         * one a scan stopped reporting, or a dismissed/accepted-risk one where the caller didn't
+         * supply one. */
         String statusReason) {}

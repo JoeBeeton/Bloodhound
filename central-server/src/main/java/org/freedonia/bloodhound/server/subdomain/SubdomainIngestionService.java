@@ -65,7 +65,24 @@ public class SubdomainIngestionService {
      * that did not reproduce it had no basis to resolve it.
      */
     public record Ingestion(
-            List<FindingPayload> findings, Set<String> unevaluatedRules, Map<String, Set<String>> unevaluatedRulesByHost) {}
+            List<FindingPayload> findings, Set<String> unevaluatedRules, Map<String, Set<String>> unevaluatedRulesByHost) {
+
+        /**
+         * The hosts this run definitively saw not resolving: those it raised
+         * SUBDOMAIN_STALE_NOT_RESOLVING for. Never includes a host whose lookup got no answer, any
+         * host in a run that looked like a resolver outage, or a name that has never resolved -
+         * see {@link SubdomainIngestionService#ingest}. Feeds findings.DeadHostFindingCloser.
+         */
+        public Set<String> nonResolvingHosts() {
+            Set<String> hosts = new HashSet<>();
+            for (FindingPayload finding : findings) {
+                if (STALE_RULE.equals(finding.ruleId()) && finding.affectedAsset() != null) {
+                    hosts.add(finding.affectedAsset());
+                }
+            }
+            return Set.copyOf(hosts);
+        }
+    }
 
     /** The findings half of {@link #ingest}, for callers that reconcile without the unevaluated sets. */
     public List<FindingPayload> ingestAndSynthesizeFindings(

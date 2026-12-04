@@ -17,6 +17,7 @@ import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.bucketbrute.BucketBruteForceIngestionService;
 import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
+import org.freedonia.bloodhound.server.findings.DeadHostFindingCloser;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
 import org.freedonia.bloodhound.server.fingerprint.FingerprintIngestionService;
@@ -43,13 +44,14 @@ class JobLifecycleServiceTest {
     private final BucketBruteForceIngestionService bucketBruteForceIngestionService =
             mock(BucketBruteForceIngestionService.class);
     private final PostQuantumIngestionService postQuantumIngestionService = mock(PostQuantumIngestionService.class);
+    private final DeadHostFindingCloser deadHostFindingCloser = mock(DeadHostFindingCloser.class);
     private final TargetRepository targetRepository = mock(TargetRepository.class);
     private final WorkerRepository workerRepository = mock(WorkerRepository.class);
     private final JobLifecycleService service = new JobLifecycleService(
             scanJobRepository, scanJobAttemptRepository, scanRunService, resultIngestionService,
             subdomainIngestionService, whoisIngestionService, ctCheckResultService, fingerprintIngestionService,
-            typosquatIngestionService, bucketBruteForceIngestionService, postQuantumIngestionService, targetRepository,
-            workerRepository, 5);
+            typosquatIngestionService, bucketBruteForceIngestionService, postQuantumIngestionService,
+            deadHostFindingCloser, targetRepository, workerRepository, 5);
 
     private final UUID jobId = UUID.randomUUID();
     private final UUID targetId = UUID.randomUUID();
@@ -148,6 +150,36 @@ class JobLifecycleServiceTest {
                 null,
                 Set.of("SUBDOMAIN_STALE_NOT_RESOLVING", "OTHER_RULE"),
                 Map.of("a.example.com", Set.of("SUBDOMAIN_STALE_NOT_RESOLVING", "OTHER_RULE")));
+    }
+
+    /**
+     * The hosts the subdomain ingestion definitively saw not resolving reach DeadHostFindingCloser,
+     * in the same transaction as the rest of the result; other modules never call it.
+     */
+    @Test
+    void result_subdomainEnum_handsThisRunsNonResolvingHostsToTheDeadHostCloser() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("SUBDOMAIN_ENUM")));
+        FindingPayload stale = new FindingPayload(
+                "SUBDOMAIN_STALE_NOT_RESOLVING", "LOW", "SUBDOMAIN_HYGIENE", "t", "d", "old.example.com", Map.of());
+        FindingPayload fresh = new FindingPayload(
+                "SUBDOMAIN_NEW_UNEXPECTED", "INFO", "SUBDOMAIN_HYGIENE", "t", "d", "new.example.com", Map.of());
+        when(subdomainIngestionService.ingest(eq(targetId), any(), any()))
+                .thenReturn(new SubdomainIngestionService.Ingestion(List.of(stale, fresh), Set.of(), Map.of()));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+
+        service.result(jobId, workerId, null, List.of(), Map.of(), List.of());
+
+        verify(deadHostFindingCloser).closeFindingsOnDeadHosts(targetId, Set.of("old.example.com"));
+    }
+
+    @Test
+    void result_otherModules_neverCallTheDeadHostCloser() {
+        when(scanJobRepository.findByIdOwnedByForUpdate(jobId, workerId)).thenReturn(Optional.of(job("NUCLEI_SCAN")));
+        when(scanJobRepository.complete(jobId, workerId, null)).thenReturn(true);
+
+        service.result(jobId, workerId, null, List.of(), Map.of(), List.of());
+
+        verify(deadHostFindingCloser, never()).closeFindingsOnDeadHosts(any(), any());
     }
 
     @Test

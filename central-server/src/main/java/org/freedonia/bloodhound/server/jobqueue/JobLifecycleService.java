@@ -6,6 +6,7 @@ import java.util.Set;
 import java.util.UUID;
 import org.freedonia.bloodhound.server.bucketbrute.BucketBruteForceIngestionService;
 import org.freedonia.bloodhound.server.ctmonitor.CtCheckResultService;
+import org.freedonia.bloodhound.server.findings.DeadHostFindingCloser;
 import org.freedonia.bloodhound.server.findings.FindingPayload;
 import org.freedonia.bloodhound.server.findings.ResultIngestionService;
 import org.freedonia.bloodhound.server.fingerprint.FingerprintIngestionService;
@@ -35,6 +36,7 @@ public class JobLifecycleService {
     private final TyposquatIngestionService typosquatIngestionService;
     private final BucketBruteForceIngestionService bucketBruteForceIngestionService;
     private final PostQuantumIngestionService postQuantumIngestionService;
+    private final DeadHostFindingCloser deadHostFindingCloser;
     private final TargetRepository targetRepository;
     private final WorkerRepository workerRepository;
     private final int leaseMinutes;
@@ -51,6 +53,7 @@ public class JobLifecycleService {
             TyposquatIngestionService typosquatIngestionService,
             BucketBruteForceIngestionService bucketBruteForceIngestionService,
             PostQuantumIngestionService postQuantumIngestionService,
+            DeadHostFindingCloser deadHostFindingCloser,
             TargetRepository targetRepository,
             WorkerRepository workerRepository,
             @Value("${bloodhound.jobqueue.lease-minutes:5}") int leaseMinutes) {
@@ -65,6 +68,7 @@ public class JobLifecycleService {
         this.typosquatIngestionService = typosquatIngestionService;
         this.bucketBruteForceIngestionService = bucketBruteForceIngestionService;
         this.postQuantumIngestionService = postQuantumIngestionService;
+        this.deadHostFindingCloser = deadHostFindingCloser;
         this.targetRepository = targetRepository;
         this.workerRepository = workerRepository;
         this.leaseMinutes = leaseMinutes;
@@ -149,6 +153,11 @@ public class JobLifecycleService {
             effectiveFindings = ingestion.findings();
             unevaluatedRules = union(unevaluatedRules, ingestion.unevaluatedRules());
             unevaluatedRulesByHost = union(unevaluatedRulesByHost, ingestion.unevaluatedRulesByHost());
+            // No job is ever queued for a host that stopped resolving (fan-out only takes active
+            // subdomains), so no module's reconciliation will ever resolve what the scanners had
+            // found on it. Close those here once the host has stayed dark past the grace period -
+            // see DeadHostFindingCloser for the conditions and DeadHostFindings for what is exempt.
+            deadHostFindingCloser.closeFindingsOnDeadHosts(job.targetId(), ingestion.nonResolvingHosts());
         } else if ("WHOIS".equals(job.moduleType())) {
             String hostname = targetRepository
                     .findById(job.targetId())

@@ -235,7 +235,10 @@ export function FindingDetailModal({ finding, onClose }: { finding: Finding | Or
           />
         </div>
       )}
-      {finding.statusReason && (finding.status === "DISMISSED" || finding.status === "ACCEPTED_RISK") && (
+      {/* RESOLVED carries a reason only when the server closed it for a stated cause (a host that
+          no longer resolves in DNS - see DeadHostFindings); a scan simply no longer finding it leaves none. */}
+      {finding.statusReason &&
+        (finding.status === "DISMISSED" || finding.status === "ACCEPTED_RISK" || finding.status === "RESOLVED") && (
         <p className="mb-4 font-mono text-xs text-slate-400">
           <span className="uppercase tracking-widest text-slate-500">Reason: </span>
           {finding.statusReason}

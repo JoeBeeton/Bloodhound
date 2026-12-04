@@ -240,6 +240,14 @@ describe("FindingDetailModal - dismiss/reopen", () => {
     expect(screen.getByText("false positive, third-party CDN")).toBeInTheDocument();
   });
 
+  it("shows why a finding was closed automatically", () => {
+    renderModal(
+      finding({ status: "RESOLVED", statusReason: "Host no longer resolves in DNS; closed automatically" }),
+    );
+
+    expect(screen.getByText("Host no longer resolves in DNS; closed automatically")).toBeInTheDocument();
+  });
+
   it("a 409 (e.g. a race) shows the server's real message and does not close the modal", async () => {
     const user = userEvent.setup();
     mockedApiFetch.mockResolvedValueOnce(

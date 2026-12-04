@@ -14,7 +14,8 @@ import org.springframework.stereotype.Repository;
  * whois_records this deliberately keeps no history, see the V11 migration comment for why.
  * A row is replaced whole when its host is evaluated ({@link #upsert}), left alone when the host
  * was not gradeable or did not answer ({@link #insertIfAbsent}, or no call at all), and deleted
- * when the host no longer exists ({@link #deleteHosts}) - see FingerprintIngestionService.
+ * when the host no longer exists ({@link #deleteHosts}) - see FingerprintIngestionService, and
+ * findings.DeadHostFindingCloser for hosts that stopped resolving and so are never fingerprinted again.
  */
 @Repository
 public class FingerprintRepository {

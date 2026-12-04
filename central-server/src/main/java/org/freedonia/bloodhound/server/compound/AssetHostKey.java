@@ -27,6 +27,17 @@ public final class AssetHostKey {
 
     /** The lowercase hostname (or IP literal, without brackets) {@code asset} is about; "" for null/blank. */
     public static String host(String asset) {
+        return stripDnsRecordPrefix(parse(asset).host());
+    }
+
+    /**
+     * The lowercase hostname (or IP literal) {@code asset} literally names, without
+     * {@link #host}'s folding of DNS-record owner names ({@code _dmarc.host},
+     * {@code selector._domainkey.host}) onto the host beneath them; "" for null/blank. For callers
+     * that need "is this finding about exactly this name" rather than CompoundRiskEngine's "which
+     * host does this finding belong with" - see findings.DeadHostFindings.
+     */
+    public static String literalHost(String asset) {
         return parse(asset).host();
     }
 
@@ -93,7 +104,7 @@ public final class AssetHostKey {
         if (host.endsWith(".")) {
             host = host.substring(0, host.length() - 1);
         }
-        return new Parsed(stripDnsRecordPrefix(host), port);
+        return new Parsed(host, port);
     }
 
     /**
