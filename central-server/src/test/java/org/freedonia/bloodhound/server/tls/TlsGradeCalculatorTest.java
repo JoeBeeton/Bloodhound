@@ -220,4 +220,26 @@ class TlsGradeCalculatorTest {
         assertThat(result.factors()).hasSize(3);
     }
 
+
+    // ---- TLS_CERT_CHAIN_ECDSA_P256_CA: soon-to-be-untrusted before Chrome's deadline, untrusted from it ----
+
+    private static final java.time.Instant P256_DEADLINE = java.time.Instant.parse("2027-03-15T00:00:00Z");
+
+    @Test
+    void p256CaBeforeChromeDeadline_doesNotCapGradeButBlocksAPlus() {
+        TlsGradeCalculator.Result result = TlsGradeCalculator.calculate(
+                List.of(new TlsFindingRow("TLS_CERT_CHAIN_ECDSA_P256_CA", "title", null, null)),
+                P256_DEADLINE.minusSeconds(1));
+        assertThat(result.grade()).isEqualTo("A");
+        assertThat(result.factors()).extracting(TlsGradeCalculator.Factor::impact)
+                .containsExactly("Keeps grade at A rather than A+");
+    }
+
+    @Test
+    void p256CaFromChromeDeadline_gradeF() {
+        TlsGradeCalculator.Result result = TlsGradeCalculator.calculate(
+                List.of(new TlsFindingRow("TLS_CERT_CHAIN_ECDSA_P256_CA", "title", null, null)), P256_DEADLINE);
+        assertThat(result.grade()).isEqualTo("F");
+        assertThat(result.factors()).extracting(TlsGradeCalculator.Factor::impact).containsExactly("Caps grade at F");
+    }
 }

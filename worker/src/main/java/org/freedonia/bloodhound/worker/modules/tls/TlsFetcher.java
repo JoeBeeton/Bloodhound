@@ -42,7 +42,8 @@ import org.slf4j.LoggerFactory;
  *
  * <ol>
  *   <li>A permissive-trust handshake to read the leaf cert's expiry and the
- *       negotiated cipher suite regardless of chain trust.
+ *       negotiated cipher suite regardless of chain trust. The certificate chain it receives is
+ *       also kept for the CA key check - see {@link CaKeyInspector}, which works offline.
  *   <li>A default-trust-store handshake solely to determine chainTrusted.
  *   <li>Two probe handshakes restricted to TLSv1 and TLSv1.1 respectively, to
  *       determine legacy-protocol support.
@@ -109,7 +110,7 @@ public class TlsFetcher {
             String preloadStatus = preloadListStatusIfClaimed(hostname, hsts.headerValue());
             return new TlsFetchResult(
                     null, true, null, false, false, hsts.reachable(), hsts.headerValue(), null, weakOnly, null, null,
-                    null, null, false, null, false, preloadStatus, null);
+                    null, null, false, null, false, preloadStatus, null, null);
         }
         boolean chainTrusted = isChainTrusted(hostname);
         boolean sslv3 = probeProtocol(hostname, "SSLv3");
@@ -146,7 +147,8 @@ public class TlsFetcher {
                 capture.protocolVersion(),
                 tls13,
                 preloadStatus,
-                postQuantum);
+                postQuantum,
+                CaKeyInspector.inspect(capture.peerChain()));
     }
 
     /**
@@ -198,7 +200,8 @@ public class TlsFetcher {
                     IoDeadline.Guard handshakeDeadline = IoDeadline.closeAfter(socket, HANDSHAKE_DEADLINE)) {
                 socket.startHandshake();
                 SSLSession session = socket.getSession();
-                X509Certificate leaf = (X509Certificate) session.getPeerCertificates()[0];
+                java.security.cert.Certificate[] peerCertificates = session.getPeerCertificates();
+                X509Certificate leaf = (X509Certificate) peerCertificates[0];
                 String issuer = leaf.getIssuerX500Principal().getName();
                 return new CapturedHandshake(
                         leaf.getNotAfter().toInstant(),
@@ -209,7 +212,8 @@ public class TlsFetcher {
                         leaf.getSigAlgName(),
                         publicKeyAlgorithm(leaf.getPublicKey()),
                         publicKeyBits(leaf.getPublicKey()),
-                        session.getProtocol());
+                        session.getProtocol(),
+                        x509Chain(peerCertificates));
             }
         } catch (Exception e) {
             throw new ScanModuleException("TLS handshake failed for " + hostname + ":" + PORT, e);
@@ -368,9 +372,27 @@ public class TlsFetcher {
         return names;
     }
 
+    /** The peer chain as sent (leaf first), X.509 certificates only, capped - see CaKeyInspector. */
+    private static List<X509Certificate> x509Chain(java.security.cert.Certificate[] peerCertificates) {
+        List<X509Certificate> chain = new ArrayList<>();
+        for (java.security.cert.Certificate cert : peerCertificates) {
+            if (chain.size() >= CaKeyInspector.MAX_SERVED_CERTIFICATES) {
+                break;
+            }
+            if (cert instanceof X509Certificate x509) {
+                chain.add(x509);
+            }
+        }
+        return List.copyOf(chain);
+    }
+
     private static final Pattern CN_PATTERN = Pattern.compile("(?:^|,)CN=([^,]+)");
 
-    /** connectedAddress: the SafeAddressValidator-resolved IP this handshake actually used - reused by the zgrab2 probe so it can't resolve differently. */
+    /**
+     * connectedAddress: the SafeAddressValidator-resolved IP this handshake actually used - reused
+     * by the zgrab2 probe so it can't resolve differently. peerChain: the certificates the server
+     * sent, leaf first, for CaKeyInspector.
+     */
     private record CapturedHandshake(
             java.time.Instant notAfter,
             String cipherSuite,
@@ -380,7 +402,8 @@ public class TlsFetcher {
             String sigAlgName,
             String publicKeyAlgorithm,
             Integer publicKeyBits,
-            String protocolVersion) {}
+            String protocolVersion,
+            List<X509Certificate> peerChain) {}
 
     private record HstsResult(boolean reachable, String headerValue) {}
 }

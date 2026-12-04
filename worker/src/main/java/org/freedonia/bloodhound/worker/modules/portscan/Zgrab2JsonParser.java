@@ -9,6 +9,7 @@ import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.regex.Pattern;
+import org.freedonia.bloodhound.worker.modules.common.ServerText;
 
 /**
  * Pure parse of zgrab2's per-target JSON output - no process invocation,
@@ -50,7 +51,7 @@ public final class Zgrab2JsonParser {
      */
     static final int MAX_SERVER_TEXT_CHARS = 200;
 
-    static final String TRUNCATION_MARKER = "...";
+    static final String TRUNCATION_MARKER = ServerText.TRUNCATION_MARKER;
 
     private Zgrab2JsonParser() {}
 
@@ -81,31 +82,11 @@ public final class Zgrab2JsonParser {
      * place it enters the worker: keep printable ASCII (0x20-0x7E) only, turn every other character
      * (CR, LF, TAB, ESC, NUL, any non-ASCII) into a space, collapse whitespace runs, trim, and cap at
      * {@link #MAX_SERVER_TEXT_CHARS}. Markup such as {@code <} stays: escaping is each output's job.
-     * Stops reading once past the cap, so a 1 MB banner costs no more than a short one.
+     * Stops reading once past the cap, so a 1 MB banner costs no more than a short one. Shared with
+     * other modules as {@link ServerText#sanitize}.
      */
     static String sanitizeServerText(String raw) {
-        if (raw == null) {
-            return "";
-        }
-        StringBuilder out = new StringBuilder(Math.min(raw.length(), MAX_SERVER_TEXT_CHARS + 1));
-        boolean pendingSpace = false;
-        for (int i = 0; i < raw.length() && out.length() <= MAX_SERVER_TEXT_CHARS; i++) {
-            char c = raw.charAt(i);
-            if (c > 0x20 && c <= 0x7E) {
-                if (pendingSpace && out.length() > 0) {
-                    out.append(' ');
-                }
-                pendingSpace = false;
-                out.append(c);
-            } else {
-                pendingSpace = true;
-            }
-        }
-        if (out.length() > MAX_SERVER_TEXT_CHARS) {
-            out.setLength(MAX_SERVER_TEXT_CHARS - TRUNCATION_MARKER.length());
-            return out.toString().stripTrailing() + TRUNCATION_MARKER;
-        }
-        return out.toString();
+        return ServerText.sanitize(raw, MAX_SERVER_TEXT_CHARS);
     }
 
     private static Optional<String> sanitized(String raw) {

@@ -115,4 +115,20 @@ class TlsAnalysisModuleMetadataTest {
                 TlsAnalysisModule.metadata(List.of(host("example.com", Set.of())), List.of("example.com"), 1);
         assertThat(metadata).doesNotContainKey(UnevaluatedRules.BY_HOST_METADATA_KEY);
     }
+
+    @Test
+    void hostWithoutACertificateChain_listsTheP256CaRuleAsUnevaluated() {
+        TlsFetchResult inspected = new TlsFetchResult(
+                Instant.now().plusSeconds(86400 * 90), true, "TLS_AES_128_GCM_SHA256", false, false, true, null,
+                "CN=Example CA", null, List.of("example.com"), "SHA256withRSA", "RSA", 2048, false, "TLSv1.3", true,
+                null, new PostQuantumKeyExchangeProbe.Result(
+                        PostQuantumKeyExchangeProbe.Status.SUPPORTED, "X25519MLKEM768", null, null),
+                new CaKeyInspector.Result(List.of(), true));
+        Map<String, Object> metadata = TlsAnalysisModule.metadata(
+                List.of(evaluated("example.com", inspected), evaluated("3des.example.com", weakSuiteOnly())),
+                List.of("example.com", "3des.example.com"),
+                2);
+        assertThat(UnevaluatedRules.byHostFrom(metadata))
+                .isEqualTo(Map.of("3des.example.com", Set.of("TLS_CERT_CHAIN_ECDSA_P256_CA")));
+    }
 }

@@ -38,13 +38,15 @@ import sun.security.x509.X509CertImpl;
 import sun.security.x509.X509CertInfo;
 
 /**
- * Writes {@code server.p12} (aliases good, bad, soon) and {@code truststore.p12} (the CA only).
+ * Writes {@code server.p12} (aliases good, bad, soon, p256ca) and {@code truststore.p12} (the RSA CA,
+ * plus an ECDSA P-256 root that p256ca's leaf is issued from but does not serve).
  * Always regenerated so notAfter stays relative to now. Run as a Gradle JavaExec, not from the test JVM.
  */
 public final class CertMaterial {
 
     static final char[] PASSWORD = "changeit".toCharArray();
     private static final String CA_DN = "CN=BloodhoundRuleFixtureCA";
+    static final String P256_CA_DN = "CN=BloodhoundRuleFixtureP256Root";
     private static final String SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
 
     public static void main(String[] args) throws Exception {
@@ -93,11 +95,37 @@ public final class CertMaterial {
                 "SHA256withRSA",
                 List.of(FixtureHosts.TLS_SOON));
 
+        KeyPair p256CaKey = ec("secp256r1");
+        X500Name p256CaName = new X500Name(P256_CA_DN);
+        X509Certificate p256CaCert = sign(
+                p256CaName,
+                p256CaName,
+                p256CaKey.getPublic(),
+                p256CaKey.getPrivate(),
+                true,
+                Date.from(now.minus(1, ChronoUnit.DAYS)),
+                Date.from(now.plus(365, ChronoUnit.DAYS)),
+                "SHA256withECDSA",
+                List.of());
+        KeyPair p256LeafKey = rsa(2048);
+        X509Certificate p256Leaf = sign(
+                new X500Name("CN=" + FixtureHosts.TLS_P256_CA),
+                p256CaName,
+                p256LeafKey.getPublic(),
+                p256CaKey.getPrivate(),
+                false,
+                Date.from(now.minus(1, ChronoUnit.DAYS)),
+                Date.from(now.plus(90, ChronoUnit.DAYS)),
+                "SHA256withECDSA",
+                List.of(FixtureHosts.TLS_P256_CA));
+
         KeyStore server = KeyStore.getInstance("PKCS12");
         server.load(null, PASSWORD);
         server.setKeyEntry("good", goodKey.getPrivate(), PASSWORD, new Certificate[] {good, caCert});
         server.setKeyEntry("bad", bad.privateKey(), PASSWORD, new Certificate[] {bad.certificate()});
         server.setKeyEntry("soon", soonKey.getPrivate(), PASSWORD, new Certificate[] {soon, caCert});
+        // Leaf only: the P-256 root must be found in the trust store, not in the served chain.
+        server.setKeyEntry("p256ca", p256LeafKey.getPrivate(), PASSWORD, new Certificate[] {p256Leaf});
         try (OutputStream out = Files.newOutputStream(dir.resolve("server.p12"))) {
             server.store(out, PASSWORD);
         }
@@ -105,6 +133,7 @@ public final class CertMaterial {
         KeyStore trust = KeyStore.getInstance("PKCS12");
         trust.load(null, PASSWORD);
         trust.setCertificateEntry("ca", caCert);
+        trust.setCertificateEntry("p256ca", p256CaCert);
         try (OutputStream out = Files.newOutputStream(dir.resolve("truststore.p12"))) {
             trust.store(out, PASSWORD);
         }
@@ -157,6 +186,12 @@ public final class CertMaterial {
                     List.of("unrelated.example"));
         }
         return new Issued(key.getPrivate(), cert);
+    }
+
+    private static KeyPair ec(String curve) throws Exception {
+        KeyPairGenerator generator = KeyPairGenerator.getInstance("EC");
+        generator.initialize(new java.security.spec.ECGenParameterSpec(curve), new SecureRandom());
+        return generator.generateKeyPair();
     }
 
     private static KeyPair rsa(int bits) throws Exception {

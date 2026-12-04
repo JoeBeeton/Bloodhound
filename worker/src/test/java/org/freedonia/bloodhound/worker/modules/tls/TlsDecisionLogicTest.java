@@ -511,7 +511,7 @@ class TlsDecisionLogicTest {
         return new TlsFetchResult(
                 NOW.plus(200, ChronoUnit.DAYS), true, "TLS_AES_128_GCM_SHA256", false, false, true,
                 "max-age=31536000; includeSubDomains", KNOWN_ISSUER, null, null, null, null, null, false,
-                tls13 ? "TLSv1.3" : "TLSv1.2", tls13, null, pq);
+                tls13 ? "TLSv1.3" : "TLSv1.2", tls13, null, pq, NO_CA_KEYS);
     }
 
     @Test
@@ -566,5 +566,149 @@ class TlsDecisionLogicTest {
         TlsFetchResult r = withPq(true, PQ_NOT_SUPPORTED);
         assertThat(TlsDecisionLogic.decide("example.com", r, NOW))
                 .isEqualTo(TlsDecisionLogic.evaluate("example.com", r, NOW).findings());
+    }
+
+    // ---- TLS_CERT_CHAIN_ECDSA_P256_CA ----
+
+    private static final String P256_RULE = "TLS_CERT_CHAIN_ECDSA_P256_CA";
+    private static final Instant DEADLINE = Instant.parse("2027-03-15T00:00:00Z");
+
+    /** Evaluated, and no CA certificate in the path at all (a self-signed leaf). */
+    private static final CaKeyInspector.Result NO_CA_KEYS = new CaKeyInspector.Result(List.of(), false);
+
+    private static CaKeyInspector.CaCertificate ca(CaKeyInspector.Role role, String cn, String keyType, boolean p256) {
+        return new CaKeyInspector.CaCertificate(role, cn, "AA:" + cn.length(), keyType, p256);
+    }
+
+    private static TlsFetchResult withCaKeys(CaKeyInspector.Result keys) {
+        return new TlsFetchResult(
+                NOW.plus(200, ChronoUnit.DAYS), true, "TLS_AES_128_GCM_SHA256", false, false, true,
+                "max-age=31536000; includeSubDomains", KNOWN_ISSUER, null, null, null, null, null, false,
+                "TLSv1.3", true, null, PQ_SUPPORTED, keys);
+    }
+
+    private static final CaKeyInspector.Result P256_INTERMEDIATE = new CaKeyInspector.Result(
+            List.of(
+                    ca(CaKeyInspector.Role.INTERMEDIATE, "Example P256 Intermediate", "EC P-256", true),
+                    ca(CaKeyInspector.Role.ROOT, "Example RSA Root", "RSA 4096", false)),
+            true);
+
+    private static RawFinding p256Finding(TlsDecisionLogic.Evaluation evaluation) {
+        return evaluation.findings().stream().filter(f -> f.ruleId().equals(P256_RULE)).findFirst().orElseThrow();
+    }
+
+    @Test
+    void p256Ca_dayBeforeDeadline_high_willStopBeingTrusted() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate(
+                "www.example.com", withCaKeys(P256_INTERMEDIATE), DEADLINE.minus(1, ChronoUnit.DAYS));
+        RawFinding finding = p256Finding(evaluation);
+        assertThat(finding.severity().name()).isEqualTo("HIGH");
+        assertThat(finding.category().name()).isEqualTo("TLS");
+        assertThat(finding.affectedAsset()).isEqualTo("www.example.com");
+        assertThat(finding.title()).contains("will stop being trusted by Chrome on 15 March 2027");
+        assertThat(finding.description())
+                .contains("will stop being trusted by Chrome on 15 March 2027")
+                .contains("intermediate CA \"Example P256 Intermediate\"")
+                .contains("Chrome Security Team's announcement of 3 December 2026");
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+        assertThat(ruleIds(evaluation.findings())).containsOnlyOnce(P256_RULE);
+    }
+
+    @Test
+    void p256Ca_lastSecondBeforeDeadline_stillHigh() {
+        RawFinding finding = p256Finding(TlsDecisionLogic.evaluate(
+                "example.com", withCaKeys(P256_INTERMEDIATE), DEADLINE.minusSeconds(1)));
+        assertThat(finding.severity().name()).isEqualTo("HIGH");
+    }
+
+    @Test
+    void p256Ca_onDeadline_critical_noLongerTrusted() {
+        RawFinding finding = p256Finding(TlsDecisionLogic.evaluate("example.com", withCaKeys(P256_INTERMEDIATE), DEADLINE));
+        assertThat(finding.severity().name()).isEqualTo("CRITICAL");
+        assertThat(finding.title()).contains("is no longer trusted by Chrome").doesNotContain("will stop");
+        assertThat(finding.description()).contains("is no longer trusted by Chrome").doesNotContain("will stop");
+    }
+
+    @Test
+    void p256Ca_evidence_listsOnlyMatchingCas_withRoleNameAndFingerprint() {
+        CaKeyInspector.Result keys = new CaKeyInspector.Result(
+                List.of(
+                        ca(CaKeyInspector.Role.INTERMEDIATE, "Example P256 Intermediate", "EC P-256", true),
+                        ca(CaKeyInspector.Role.INTERMEDIATE, "Example P384 Intermediate", "EC P-384", false),
+                        ca(CaKeyInspector.Role.ROOT, "Example P256 Root", "EC P-256", true)),
+                true);
+        RawFinding finding = p256Finding(TlsDecisionLogic.evaluate("example.com", withCaKeys(keys), NOW));
+        assertThat(finding.evidence())
+                .containsEntry("chromeDistrustDate", "2027-03-15")
+                .containsEntry("pathToTrustedRootBuilt", true)
+                .containsEntry("caCertificates", List.of(
+                        java.util.Map.of("role", "intermediate", "commonName", "Example P256 Intermediate",
+                                "sha256Fingerprint", "AA:25"),
+                        java.util.Map.of("role", "root", "commonName", "Example P256 Root",
+                                "sha256Fingerprint", "AA:17")));
+        assertThat(finding.description()).contains("intermediate CA \"Example P256 Intermediate\" and 1 more");
+    }
+
+    @Test
+    void p256Ca_evidenceListIsCapped() {
+        List<CaKeyInspector.CaCertificate> many = new java.util.ArrayList<>();
+        for (int i = 0; i < 14; i++) {
+            many.add(ca(CaKeyInspector.Role.INTERMEDIATE, "Example CA " + i, "EC P-256", true));
+        }
+        RawFinding finding = p256Finding(TlsDecisionLogic.evaluate(
+                "example.com", withCaKeys(new CaKeyInspector.Result(many, false)), NOW));
+        assertThat((List<?>) finding.evidence().get("caCertificates")).hasSize(TlsDecisionLogic.MAX_P256_CA_EVIDENCE_ENTRIES);
+        assertThat(finding.evidence()).containsEntry("pathToTrustedRootBuilt", false);
+    }
+
+    @Test
+    void p256Ca_hostileNameReachesTitleAndDescriptionOnlySanitised() {
+        CaKeyInspector.Result keys = new CaKeyInspector.Result(
+                List.of(ca(CaKeyInspector.Role.INTERMEDIATE, "Evil\r\n<img src=x>\u0000CA" + "x".repeat(400), "EC P-256", true)),
+                true);
+        RawFinding finding = p256Finding(TlsDecisionLogic.evaluate("example.com", withCaKeys(keys), NOW));
+        String name = (String) ((java.util.Map<?, ?>) ((List<?>) finding.evidence().get("caCertificates")).get(0)).get("commonName");
+        assertThat(name).startsWith("Evil <img src=x> CAxxx").hasSize(CaKeyInspector.MAX_COMMON_NAME_CHARS);
+        assertThat(finding.title() + finding.description()).doesNotContain("\r").doesNotContain("\n").doesNotContain("\u0000");
+    }
+
+    @Test
+    void noP256Ca_evaluatedWithoutFinding_soAnOpenFindingResolves() {
+        CaKeyInspector.Result keys = new CaKeyInspector.Result(
+                List.of(ca(CaKeyInspector.Role.INTERMEDIATE, "Example RSA Intermediate", "RSA 2048", false)), true);
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withCaKeys(keys), NOW);
+        assertThat(evaluation.findings()).isEmpty();
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+
+        TlsDecisionLogic.Evaluation selfSigned = TlsDecisionLogic.evaluate("example.com", withCaKeys(NO_CA_KEYS), NOW);
+        assertThat(ruleIds(selfSigned.findings())).doesNotContain(P256_RULE);
+        assertThat(selfSigned.unevaluatedRules()).isEmpty();
+    }
+
+    @Test
+    void chainNotInspected_unevaluatedAndNoFinding() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withCaKeys(null), NOW);
+        assertThat(ruleIds(evaluation.findings())).doesNotContain(P256_RULE);
+        assertThat(evaluation.unevaluatedRules()).containsExactly(P256_RULE);
+    }
+
+    @Test
+    void weakSuiteOnlyPath_noChain_unevaluated() {
+        TlsFetchResult weakOnly = new TlsFetchResult(
+                null, true, null, false, false, true, null, null, "TLS_RSA_WITH_3DES_EDE_CBC_SHA", null, null, null,
+                null, false, null, false, null, null, null);
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", weakOnly, NOW);
+        assertThat(ruleIds(evaluation.findings())).doesNotContain(P256_RULE).contains("TLS_WEAK_CIPHER_SUITE");
+        assertThat(evaluation.unevaluatedRules()).containsExactly(P256_RULE);
+    }
+
+    @Test
+    void p256AndPostQuantumBothUnevaluated_bothListed() {
+        TlsFetchResult r = new TlsFetchResult(
+                NOW.plus(200, ChronoUnit.DAYS), true, "TLS_AES_128_GCM_SHA256", false, false, true,
+                "max-age=31536000; includeSubDomains", KNOWN_ISSUER, null, null, null, null, null, false,
+                "TLSv1.3", true, null, PQ_UNKNOWN, null);
+        assertThat(TlsDecisionLogic.evaluate("example.com", r, NOW).unevaluatedRules())
+                .containsExactlyInAnyOrder(P256_RULE, PQ_RULE);
     }
 }

@@ -25,7 +25,7 @@ import javax.net.ssl.X509ExtendedKeyManager;
 
 /**
  * TLS on 443. The server offers SSLv3 through TLS 1.2 and not TLS 1.3, so every scan of a
- * reachable host fires TLS_1_3_NOT_SUPPORTED. SNI selects the bad, soon, or good alias.
+ * reachable host fires TLS_1_3_NOT_SUPPORTED. SNI selects the bad, soon, p256ca or good alias.
  */
 public final class TlsServer implements AutoCloseable {
 
@@ -147,6 +147,9 @@ public final class TlsServer implements AutoCloseable {
             if (FixtureHosts.TLS_SOON.equals(host)) {
                 return "soon";
             }
+            if (FixtureHosts.TLS_P256_CA.equals(host)) {
+                return "p256ca";
+            }
             return "good";
         }
 
@@ -181,7 +184,7 @@ public final class TlsServer implements AutoCloseable {
 
         @Override
         public String[] getServerAliases(String keyType, Principal[] issuers) {
-            return new String[] {"good", "bad", "soon"};
+            return new String[] {"good", "bad", "soon", "p256ca"};
         }
 
         @Override

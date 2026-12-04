@@ -75,6 +75,7 @@ class RuleCoverage {
             "EMAIL_MTA_STS_MISSING",
             "TLS_CERT_EXPIRED",
             "TLS_CERT_EXPIRING_SOON",
+            "TLS_CERT_CHAIN_ECDSA_P256_CA",
             "TLS_NO_HSTS",
             "TLS_HSTS_SHORT_MAX_AGE",
             "TLS_HSTS_PRELOAD_NOT_ELIGIBLE",

@@ -74,6 +74,15 @@ tasks.named<JavaCompile>("compileRuleIntegrationTestJava") {
     options.compilerArgs.addAll(ruleExports)
 }
 
+// The TLS unit tests build certificate chains with the JDK's own X.509 classes, as CertMaterial
+// does - no certificate-building library is on the classpath. Test source set only.
+tasks.named<JavaCompile>("compileTestJava") {
+    options.compilerArgs.addAll(ruleExports)
+}
+tasks.named<Test>("test") {
+    jvmArgs(ruleExports)
+}
+
 tasks.register<JavaExec>("generateRuleFixtureMaterial") {
     group = "verification"
     description = "Regenerates rule-integration TLS material with dates relative to now."

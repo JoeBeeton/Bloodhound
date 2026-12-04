@@ -1,9 +1,11 @@
 package org.freedonia.bloodhound.server.tls;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Set;
+import org.freedonia.bloodhound.common.findings.EcdsaP256CaDistrust;
 import org.freedonia.bloodhound.server.findings.FindingRepository.TlsFindingRow;
 
 /**
@@ -62,6 +64,9 @@ public final class TlsGradeCalculator {
             "TLS_HSTS_PRELOAD_NOT_ELIGIBLE",
             "TLS_HSTS_NOT_ON_PRELOAD_LIST",
             "TLS_CERT_EXPIRING_SOON",
+            // Before Chrome's distrust date this is a certificate that needs replacing soon, like
+            // TLS_CERT_EXPIRING_SOON; from that date it caps the grade at F instead (see calculate).
+            EcdsaP256CaDistrust.RULE_ID,
             // Qualys does not grade post-quantum support; it is still an actionable item.
             "TLS_NO_POST_QUANTUM_KEY_EXCHANGE");
 
@@ -74,6 +79,15 @@ public final class TlsGradeCalculator {
     public static final Result NOT_SCANNED = new Result(null, List.of());
 
     public static Result calculate(List<TlsFindingRow> findings) {
+        return calculate(findings, Instant.now());
+    }
+
+    /**
+     * now: only TLS_CERT_CHAIN_ECDSA_P256_CA depends on it - an ECDSA P-256 CA in the chain is an
+     * actionable item before {@link EcdsaP256CaDistrust#CHROME_DISTRUST_FROM} and, from then on, a
+     * chain Chrome no longer trusts, graded like TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN.
+     */
+    static Result calculate(List<TlsFindingRow> findings, Instant now) {
         if (findings == null || findings.isEmpty()) {
             return NOT_SCANNED;
         }
@@ -92,6 +106,7 @@ public final class TlsGradeCalculator {
                 case "TLS_NO_FORWARD_SECRECY", "TLS_CERT_SIGNATURE_ALGORITHM_WEAK", "TLS_CT_UNEXPECTED_ISSUER" -> RANK_B;
                 case "TLS_CERT_KEY_TOO_SHORT" -> RANK_C;
                 case "TLS_1_3_NOT_SUPPORTED" -> RANK_A_MINUS;
+                case EcdsaP256CaDistrust.RULE_ID -> EcdsaP256CaDistrust.distrustedAt(now) ? RANK_F : null;
                 default -> null; // not grade-relevant on its own - may still gate A+, see below
             };
             if (cap != null && cap < rank) {

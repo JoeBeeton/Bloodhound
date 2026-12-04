@@ -29,7 +29,39 @@ public record TlsFetchResult(
         String negotiatedProtocol,
         boolean tls13Supported,
         String hstsPreloadListStatus,
-        PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange) {
+        PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange,
+        CaKeyInspector.Result caCertificateKeys) {
+
+    /**
+     * caCertificateKeys: the CA certificates in the host's certificate path and their key types
+     * (see CaKeyInspector), for TLS_CERT_CHAIN_ECDSA_P256_CA; null when no certificate chain was
+     * captured (the weak-suite-only path) or it could not be inspected - the rule is then not
+     * evaluated for the host.
+     */
+    public TlsFetchResult(
+            Instant certNotAfter,
+            boolean chainTrusted,
+            String cipherSuite,
+            boolean tls1Supported,
+            boolean tls11Supported,
+            boolean httpsReachable,
+            String hstsHeaderValue,
+            String certIssuer,
+            String weakCipherNegotiated,
+            List<String> certDnsNames,
+            String certSignatureAlgorithm,
+            String certPublicKeyAlgorithm,
+            Integer certPublicKeyBits,
+            boolean sslv3Supported,
+            String negotiatedProtocol,
+            boolean tls13Supported,
+            String hstsPreloadListStatus,
+            PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange) {
+        this(certNotAfter, chainTrusted, cipherSuite, tls1Supported, tls11Supported, httpsReachable, hstsHeaderValue,
+                certIssuer, weakCipherNegotiated, certDnsNames, certSignatureAlgorithm, certPublicKeyAlgorithm,
+                certPublicKeyBits, sslv3Supported, negotiatedProtocol, tls13Supported, hstsPreloadListStatus,
+                postQuantumKeyExchange, null);
+    }
 
     /**
      * postQuantumKeyExchange: the hybrid ML-KEM group probe (see PostQuantumKeyExchangeProbe), only
