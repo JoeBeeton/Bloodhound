@@ -49,7 +49,35 @@ public final class DeepPortScanDecisionLogic {
      * to surface. Service identification is taken from whichever family's
      * entry actually got a positive ID, if either did.
      */
-    public static List<RawFinding> decide(String hostname, List<PortDetail> openPorts) {
+    /**
+     * What a deep scan actually covered, stated in NETWORK_FULL_PORT_SURFACE's evidence so the
+     * finding never claims more than was scanned: which TCP ports, over which address families,
+     * by what method - and which resolved families were not scanned at all (e.g. no IPv6 route
+     * from the worker).
+     */
+    public record ScanCoverage(
+            String portRange,
+            List<String> addressFamiliesScanned,
+            List<String> addressFamiliesNotScanned,
+            String method) {
+
+        public ScanCoverage {
+            addressFamiliesScanned = List.copyOf(addressFamiliesScanned);
+            addressFamiliesNotScanned = List.copyOf(addressFamiliesNotScanned);
+        }
+
+        /** Test convenience: the full range over IPv4 only, nothing skipped. */
+        static ScanCoverage fullRangeIpv4() {
+            return new ScanCoverage("1-65535", List.of("IPv4"), List.of(), "tcp-connect");
+        }
+    }
+
+    /** Tests only - the summary then states full-range IPv4 coverage, see {@link ScanCoverage#fullRangeIpv4}. */
+    static List<RawFinding> decide(String hostname, List<PortDetail> openPorts) {
+        return decide(hostname, openPorts, ScanCoverage.fullRangeIpv4());
+    }
+
+    public static List<RawFinding> decide(String hostname, List<PortDetail> openPorts, ScanCoverage coverage) {
         Map<Integer, List<PortDetail>> byPort = new TreeMap<>();
         for (PortDetail detail : openPorts) {
             byPort.computeIfAbsent(detail.portId(), p -> new ArrayList<>()).add(detail);
@@ -219,14 +247,26 @@ public final class DeepPortScanDecisionLogic {
         }
 
         List<Integer> allOpenPortIds = new ArrayList<>(byPort.keySet());
+        Map<String, Object> surfaceEvidence = new LinkedHashMap<>();
+        surfaceEvidence.put("openPortCount", allOpenPortIds.size());
+        surfaceEvidence.put("ports", allOpenPortIds);
+        surfaceEvidence.put("portRangeScanned", coverage.portRange());
+        surfaceEvidence.put("addressFamiliesScanned", coverage.addressFamiliesScanned());
+        surfaceEvidence.put("addressFamiliesNotScanned", coverage.addressFamiliesNotScanned());
+        surfaceEvidence.put("scanMethod", coverage.method());
+        String notScanned = coverage.addressFamiliesNotScanned().isEmpty()
+                ? ""
+                : " " + String.join("/", coverage.addressFamiliesNotScanned()) + " was not scanned.";
         findings.add(new RawFinding(
                 "NETWORK_FULL_PORT_SURFACE",
                 Severity.INFO,
                 Category.NETWORK,
                 "Full-range port scan summary",
-                "A full 65535-port deep scan found " + allOpenPortIds.size() + " open TCP port(s).",
+                "A deep scan of TCP ports " + coverage.portRange() + " over "
+                        + String.join(" and ", coverage.addressFamiliesScanned()) + " found " + allOpenPortIds.size()
+                        + " open port(s)." + notScanned,
                 hostname,
-                Map.of("openPortCount", allOpenPortIds.size(), "ports", allOpenPortIds)));
+                surfaceEvidence));
 
         return findings;
     }

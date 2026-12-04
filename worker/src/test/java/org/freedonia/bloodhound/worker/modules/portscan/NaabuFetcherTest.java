@@ -40,6 +40,21 @@ class NaabuFetcherTest {
         assertThat(command).contains("-no-stdin", "-Pn", "-json", "-silent", "-no-color", "-duc");
     }
 
+    /**
+     * naabu's -timeout is a goflags duration whose bare-number unit is SECONDS, despite its help
+     * text saying milliseconds: "-timeout 1500" meant 25 minutes per connect, so every probe of a
+     * silently-dropped port waited for the kernel's own SYN give-up (~127s) and no real host ever
+     * finished. The value must always carry an explicit unit.
+     */
+    @Test
+    void probeTimeoutCarriesAnExplicitUnit() {
+        List<String> command = NaabuFetcher.command("192.0.2.10");
+        String timeout = command.get(command.indexOf("-timeout") + 1);
+
+        assertThat(timeout).matches("\\d+ms");
+        assertThat(Integer.parseInt(timeout.replace("ms", ""))).isBetween(1000, 3000);
+    }
+
     @Test
     void cleanExitReturnsParsedPorts() throws Exception {
         String script = "printf '%s\\n' '" + line("192.0.2.10", 443) + "' '" + line("192.0.2.10", 22) + "' '"

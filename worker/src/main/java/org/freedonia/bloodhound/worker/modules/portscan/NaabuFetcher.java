@@ -48,15 +48,52 @@ import org.freedonia.bloodhound.worker.modules.SensitiveEnvironment;
  * that fallback). {@code -Pn} - no host-discovery phase, which without raw sockets could only
  * guess and would risk skipping a live host that ignores probes; the address is already known to
  * resolve. {@code -duc} - no update check call to ProjectDiscovery from inside a scan.
+ *
+ * <p><b>Speed and accuracy against hosts that silently drop closed ports</b> (most real ones),
+ * measured in a production worker against a filtered host, other jobs running in the same VPN
+ * namespace; see naabu 2.6.1 runner.go for the mechanics:
+ * <ul>
+ *   <li>{@code -timeout} is a goflags duration whose unit for a bare number is SECONDS (the help
+ *       text says milliseconds). The original {@code -timeout 1500} meant 25 minutes, so each
+ *       dropped port held its socket until the kernel gave up on the SYN (tcp_syn_retries=6,
+ *       ~127s) and no full scan of a filtered host could finish - 300 ports did not complete in
+ *       45s; with {@code 1500ms} they took 4s. Because naabu probes ports in random order, a
+ *       killed run had reached a random subset of the open ports: the "missed in one run, found
+ *       in another" results. (Ports printed twice are naabu's live line plus its end-of-run
+ *       summary; the parser deduplicates.)</li>
+ *   <li>In connect mode naabu's concurrency IS {@code -rate} (one in-flight dial per rate slot;
+ *       {@code -c} plays no part), so throughput against a dropping host is rate / timeout:
+ *       600 / 1.5s = 400 probes/s, a 65535-port pass in ~165s (measured 168-169s, three runs,
+ *       identical port lists each time).</li>
+ *   <li>File descriptors are not a limit: the container's soft nofile is 1024, but the Go
+ *       runtime raises naabu's own soft limit to the hard limit (524288) at start-up.</li>
+ *   <li>Conntrack is the shared limit. Every probe of a dropped port leaves a SYN_SENT entry for
+ *       120s in the VPN namespace's table (nf_conntrack_max 262144, shared with the other two
+ *       workers and every other scanner there); when it fills, the namespace drops new
+ *       connections of every kind. At 400 probes/s one scan holds ~50k entries (measured
+ *       +52k); three concurrent deep scans stay well inside the table. This, not speed, is why
+ *       the rate is not higher.</li>
+ *   <li>1.5s per probe leaves room for one kernel SYN retransmission (initial RTO 1s) over the
+ *       VPN, and {@code -retries 2} runs a second full pass (naabu counts passes, not extra
+ *       attempts: {@code -retries 1} is a single pass) that re-probes every port not yet found
+ *       open - accuracy over speed, ~330s per family.</li>
+ * </ul>
  */
 public class NaabuFetcher {
 
+    static final String PORT_RANGE = "1-65535";
+    static final int PROBE_TIMEOUT_MS = 1500;
+    static final int RATE = 600;
+    static final int PASSES = 2;
+
     /**
-     * Per address family. A full 1-65535 connect scan of a real host through the VPN took 169s
-     * at these settings (measured in a production worker), so this leaves headroom while staying
-     * far below the PORT_SCAN_DEEP job deadline (45m) even for two families.
+     * Per address family. Two passes against a filtered host take ~330s (see the class doc);
+     * this allows twice that for contention on the shared VPN exit. A run that still has not
+     * finished fails the job rather than reporting a partial range. DeepPortScanModule's
+     * worstCaseSeconds() checks this, for two families plus identification, against the
+     * PORT_SCAN_DEEP job deadline.
      */
-    private static final long HARD_TIMEOUT_SECONDS = 300;
+    static final long HARD_TIMEOUT_SECONDS = 720;
 
     /** After stdout closes, how long the process gets to exit before it counts as a failure. */
     private static final long EXIT_WAIT_SECONDS = 10;
@@ -64,7 +101,7 @@ public class NaabuFetcher {
     /**
      * Total stdout read before the run is abandoned as a failure. Lines are parsed as they arrive
      * and not kept, so this bounds time spent, not memory. A host answering on every port gives
-     * 65535 lines of ~110 bytes per pass, twice with {@code -retries 1}: ~15MB.
+     * 65535 lines of ~110 bytes, printed live and again in naabu's end-of-run summary: ~15MB.
      */
     private static final long MAX_OUTPUT_BYTES = 32_000_000L;
 
@@ -104,7 +141,7 @@ public class NaabuFetcher {
         return List.of(
                 "naabu",
                 "-host", ip,
-                "-p", "1-65535",
+                "-p", PORT_RANGE,
                 "-scan-type", "c",
                 "-Pn",
                 "-json",
@@ -112,9 +149,10 @@ public class NaabuFetcher {
                 "-no-color",
                 "-duc",
                 "-no-stdin",
-                "-timeout", "1500",
-                "-retries", "1",
-                "-rate", "2000");
+                // Explicit unit - a bare number is seconds, see the class doc.
+                "-timeout", PROBE_TIMEOUT_MS + "ms",
+                "-retries", String.valueOf(PASSES),
+                "-rate", String.valueOf(RATE));
     }
 
     /**

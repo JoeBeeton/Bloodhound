@@ -71,6 +71,17 @@ class DeepPortScanModuleTest {
         assertThat(result.findings()).extracting(RawFinding::ruleId).containsExactly("NETWORK_FULL_PORT_SURFACE");
         assertThat(result.rawMetadata()).containsEntry("addressFamiliesScanned", List.of("IPv4"));
         assertThat(result.rawMetadata()).doesNotContainKey("addressFamiliesWithoutRoute");
+        assertThat(result.findings().get(0).evidence())
+                .containsEntry("portRangeScanned", "1-65535")
+                .containsEntry("addressFamiliesScanned", List.of("IPv4"))
+                .containsEntry("addressFamiliesNotScanned", List.of())
+                .containsEntry("scanMethod", "tcp-connect");
+    }
+
+    /** The module's own timeouts must fire before the generic 45-minute PORT_SCAN_DEEP job deadline. */
+    @Test
+    void worstCaseRuntimeStaysInsideTheJobDeadline() {
+        assertThat(DeepPortScanModule.worstCaseSeconds()).isLessThan(45 * 60 - 5 * 60);
     }
 
     @Test

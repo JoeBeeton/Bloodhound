@@ -428,4 +428,23 @@ class DeepPortScanDecisionLogicTest {
                 .toList();
         assertThat(ids).contains("PORT_OPEN_UNENCRYPTED_MGMT", "NETWORK_CLEARTEXT_MAIL_PROTOCOL_EXPOSED");
     }
+
+    @Test
+    void fullPortSurfaceSummary_statesWhatWasActuallyCovered() {
+        var coverage = new DeepPortScanDecisionLogic.ScanCoverage("1-65535", List.of("IPv4"), List.of("IPv6"), "tcp-connect");
+
+        RawFinding summary = DeepPortScanDecisionLogic.decide("example.com", List.of(port(443)), coverage).stream()
+                .filter(f -> f.ruleId().equals("NETWORK_FULL_PORT_SURFACE"))
+                .findFirst()
+                .orElseThrow();
+
+        assertThat(summary.evidence())
+                .containsEntry("portRangeScanned", "1-65535")
+                .containsEntry("addressFamiliesScanned", List.of("IPv4"))
+                .containsEntry("addressFamiliesNotScanned", List.of("IPv6"))
+                .containsEntry("scanMethod", "tcp-connect");
+        assertThat(summary.description())
+                .contains("TCP ports 1-65535 over IPv4 found 1 open port(s)")
+                .contains("IPv6 was not scanned");
+    }
 }

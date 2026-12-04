@@ -76,10 +76,25 @@ public class DeepPortScanModule implements ScanModule {
      * PER_PORT_TIMEOUT_SECONDS each on IDENTIFY_POOL_SIZE threads. A host that accepts a TCP
      * connection on every port (some firewalls and tarpits do) would otherwise queue 65535 of
      * them and run into the job deadline; past this many ports the rest are reported open
-     * without identification (counted in the job metadata). Worst case: 256 / 8 * 20s, about 11
-     * minutes per family.
+     * without identification (counted in the job metadata). Worst case: 128 / 8 * 20s, about 5.5
+     * minutes per family - see {@link #worstCaseSeconds()} for the whole-job budget.
      */
-    static final int MAX_PORTS_TO_IDENTIFY = 256;
+    static final int MAX_PORTS_TO_IDENTIFY = 128;
+
+    /** The most address families one host is scanned over (one IPv4 and one IPv6 address). */
+    static final int MAX_FAMILIES = 2;
+
+    /**
+     * Upper bound on one job's runtime from this module's own timeouts: per family, naabu's hard
+     * timeout plus a full identification queue. Must stay below the PORT_SCAN_DEEP job deadline
+     * (worker application.yml, 45m) so the module's own, specific timeout error - not the
+     * generic "job deadline exceeded" - is what a slow scan reports. Pinned by a unit test.
+     */
+    static long worstCaseSeconds() {
+        long identifySeconds = (long) Math.ceil((double) MAX_PORTS_TO_IDENTIFY / IDENTIFY_POOL_SIZE)
+                * PER_PORT_TIMEOUT_SECONDS;
+        return MAX_FAMILIES * (NaabuFetcher.HARD_TIMEOUT_SECONDS + identifySeconds);
+    }
 
     private final NaabuFetcher naabuFetcher;
     private final RouteChecker routeChecker;
@@ -173,7 +188,10 @@ public class DeepPortScanModule implements ScanModule {
             throw new ScanModuleException("no route from this worker to any address of " + hostname + " (families: "
                     + String.join(", ", withoutRoute) + ") - port surface not evaluated");
         }
-        return new HostScan(DeepPortScanDecisionLogic.decide(hostname, allDetails), scanned, withoutRoute, notIdentified);
+        DeepPortScanDecisionLogic.ScanCoverage coverage = new DeepPortScanDecisionLogic.ScanCoverage(
+                NaabuFetcher.PORT_RANGE, scanned, withoutRoute, "tcp-connect");
+        return new HostScan(
+                DeepPortScanDecisionLogic.decide(hostname, allDetails, coverage), scanned, withoutRoute, notIdentified);
     }
 
     /** Whether the kernel has a route to an address - see {@link #hasRouteTo}. */
