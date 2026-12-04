@@ -15,6 +15,18 @@
 {
 	auto_https off
 	admin off
+
+	# Caddy logs the whole request, headers included, with every proxy error (logger
+	# http.log.error) - for example each time central-server is restarting. It redacts
+	# Authorization and Cookie by itself, but not a custom header, so the worker API key was
+	# written to this container's log in clear. Drop that header from every log entry.
+	log {
+		format filter {
+			fields {
+				request>headers>X-Worker-Api-Key delete
+			}
+		}
+	}
 }
 
 :8080 {
