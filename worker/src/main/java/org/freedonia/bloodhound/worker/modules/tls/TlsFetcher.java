@@ -44,7 +44,10 @@ import org.slf4j.LoggerFactory;
  *   <li>A permissive-trust handshake to read the leaf cert's expiry and the
  *       negotiated cipher suite regardless of chain trust. The certificate chain it receives is
  *       also kept for the CA key check - see {@link CaKeyInspector}, which works offline.
- *   <li>A default-trust-store handshake solely to determine chainTrusted.
+ *   <li>A default-trust-store handshake solely to determine chainTrusted. When it fails, the
+ *       missing intermediates are fetched from the leaf's AIA CA Issuers URL (plain HTTP to a
+ *       public CA host - see {@link AiaIssuerFetcher}, {@link ChainCompleter}) to tell an
+ *       incomplete chain from an untrusted one.
  *   <li>Two probe handshakes restricted to TLSv1 and TLSv1.1 respectively, to
  *       determine legacy-protocol support.
  *   <li>A zgrab2 handshake offering only known-weak cipher suites - see
@@ -79,6 +82,7 @@ public class TlsFetcher {
     private final WeakCipherProbe weakCipherProbe = new WeakCipherProbe();
     private final PostQuantumKeyExchangeProbe postQuantumProbe = new PostQuantumKeyExchangeProbe();
     private final HstsPreloadClient hstsPreloadClient = new HstsPreloadClient();
+    private final AiaIssuerFetcher aiaIssuerFetcher = new AiaIssuerFetcher();
 
     private static final X509TrustManager PERMISSIVE_TRUST_MANAGER = new X509TrustManager() {
         @Override
@@ -113,6 +117,14 @@ public class TlsFetcher {
                     null, null, false, null, false, preloadStatus, null, null);
         }
         boolean chainTrusted = isChainTrusted(hostname);
+        // Only for a chain the handshake rejected: is it merely missing intermediates the AIA CA
+        // Issuers URL would supply? Bounded by ChainCompleter.TOTAL_BUDGET (8s); never throws.
+        ChainCompleter.Result chainCompletion = chainTrusted
+                ? null
+                : ChainCompleter.complete(
+                        capture.peerChain(),
+                        ChainCompleter.authType(capture.protocolVersion(), capture.cipherSuite()),
+                        aiaIssuerFetcher::fetch);
         boolean sslv3 = probeProtocol(hostname, "SSLv3");
         boolean tls1 = probeProtocol(hostname, "TLSv1");
         boolean tls11 = probeProtocol(hostname, "TLSv1.1");
@@ -148,7 +160,25 @@ public class TlsFetcher {
                 tls13,
                 preloadStatus,
                 postQuantum,
-                CaKeyInspector.inspect(capture.peerChain()));
+                CaKeyInspector.inspect(caKeyCheckChain(capture.peerChain(), chainCompletion)),
+                chainCompletion);
+    }
+
+    /**
+     * The served chain, plus the fetched intermediates when ChainCompleter completed it to a valid
+     * path: the P-256 CA check then sees the path a browser that fetches them (Chrome) builds -
+     * served certificates alone would show no CA at all for a leaf-only chain. Fetched certificates
+     * go after the served ones, so the trusted-first walk is unchanged up to where the served chain
+     * stopped.
+     */
+    static List<X509Certificate> caKeyCheckChain(List<X509Certificate> served, ChainCompleter.Result completion) {
+        if (served == null || completion == null || completion.outcome() != ChainCompleter.Outcome.COMPLETED
+                || completion.fetchedCertificates().isEmpty()) {
+            return served;
+        }
+        List<X509Certificate> chain = new ArrayList<>(served);
+        chain.addAll(completion.fetchedCertificates());
+        return List.copyOf(chain);
     }
 
     /**
@@ -222,7 +252,9 @@ public class TlsFetcher {
 
     /**
      * Separate connection using the JDK's default trust manager (init with no
-     * TrustManager array = default cacerts-backed validation). A handshake
+     * TrustManager array = default cacerts-backed validation). ChainCompleter validates a
+     * completed chain with that same trust manager (CaKeyInspector#defaultTrustManager), so this
+     * and TLS_CERT_CHAIN_INCOMPLETE cannot disagree about what "validates" means. A handshake
      * failure specifically due to certificate trust means untrusted; any
      * other failure (timeout, connection reset, etc.) is a different kind of
      * problem than "we connected but didn't trust it" - treated as trusted

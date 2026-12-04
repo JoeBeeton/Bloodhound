@@ -14,11 +14,17 @@ import java.security.spec.ECParameterSpec;
 import java.security.spec.ECPublicKeySpec;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Date;
+import java.util.List;
 import javax.security.auth.x500.X500Principal;
 import sun.security.util.DerValue;
 import sun.security.util.ObjectIdentifier;
 import sun.security.x509.AVA;
+import sun.security.x509.AccessDescription;
+import sun.security.x509.AuthorityInfoAccessExtension;
+import sun.security.x509.GeneralName;
+import sun.security.x509.URIName;
 import sun.security.x509.AlgorithmId;
 import sun.security.x509.BasicConstraintsExtension;
 import sun.security.x509.CertificateAlgorithmId;
@@ -87,20 +93,43 @@ final class TestCertificates {
     static X509Certificate certificate(
             X500Principal subject, X500Principal issuer, PublicKey subjectKey, PrivateKey issuerKey, boolean ca)
             throws Exception {
-        String sigAlg = "EC".equals(issuerKey.getAlgorithm()) ? "SHA384withECDSA" : "SHA256withRSA";
         Instant now = Instant.now();
+        return certificate(subject, issuer, subjectKey, issuerKey, ca, ca ? 1 : -1, List.of(),
+                now.minus(1, ChronoUnit.DAYS), now.plus(365, ChronoUnit.DAYS));
+    }
+
+    /** With an AIA extension listing caIssuerUrls (plus an OCSP entry, which must be ignored) when non-empty. */
+    static X509Certificate certificate(
+            String subjectDn, String issuerDn, PublicKey subjectKey, PrivateKey issuerKey, boolean ca, int pathLen,
+            List<String> caIssuerUrls) throws Exception {
+        Instant now = Instant.now();
+        return certificate(new X500Principal(subjectDn), new X500Principal(issuerDn), subjectKey, issuerKey, ca,
+                pathLen, caIssuerUrls, now.minus(1, ChronoUnit.DAYS), now.plus(365, ChronoUnit.DAYS));
+    }
+
+    static X509Certificate certificate(
+            X500Principal subject,
+            X500Principal issuer,
+            PublicKey subjectKey,
+            PrivateKey issuerKey,
+            boolean ca,
+            int pathLen,
+            List<String> caIssuerUrls,
+            Instant notBefore,
+            Instant notAfter)
+            throws Exception {
+        String sigAlg = "EC".equals(issuerKey.getAlgorithm()) ? "SHA384withECDSA" : "SHA256withRSA";
         X509CertInfo info = new X509CertInfo();
         info.setVersion(new CertificateVersion(CertificateVersion.V3));
         info.setSerialNumber(new CertificateSerialNumber(new BigInteger(64, new SecureRandom())));
         info.setSubject(new X500Name(subject.getEncoded()));
         info.setIssuer(new X500Name(issuer.getEncoded()));
-        info.setValidity(new CertificateValidity(
-                Date.from(now.minus(1, ChronoUnit.DAYS)), Date.from(now.plus(365, ChronoUnit.DAYS))));
+        info.setValidity(new CertificateValidity(Date.from(notBefore), Date.from(notAfter)));
         info.setKey(new CertificateX509Key(subjectKey));
         info.setAlgorithmId(new CertificateAlgorithmId(AlgorithmId.get(sigAlg)));
         CertificateExtensions extensions = new CertificateExtensions();
         extensions.setExtension(
-                BasicConstraintsExtension.NAME, new BasicConstraintsExtension(Boolean.TRUE, ca, ca ? 1 : -1));
+                BasicConstraintsExtension.NAME, new BasicConstraintsExtension(Boolean.TRUE, ca, ca ? pathLen : -1));
         boolean[] usage = new boolean[9];
         if (ca) {
             usage[5] = true; // keyCertSign
@@ -108,7 +137,42 @@ final class TestCertificates {
             usage[0] = true; // digitalSignature
         }
         extensions.setExtension(KeyUsageExtension.NAME, new KeyUsageExtension(usage));
+        if (!caIssuerUrls.isEmpty()) {
+            List<AccessDescription> descriptions = new ArrayList<>();
+            descriptions.add(new AccessDescription(
+                    AccessDescription.Ad_OCSP_Id, new GeneralName(new URIName("http://ocsp.example.test/"))));
+            for (String url : caIssuerUrls) {
+                descriptions.add(new AccessDescription(AccessDescription.Ad_CAISSUERS_Id, new GeneralName(new URIName(url))));
+            }
+            extensions.setExtension(AuthorityInfoAccessExtension.NAME, new AuthorityInfoAccessExtension(descriptions));
+        }
         info.setExtensions(extensions);
         return X509CertImpl.newSigned(info, issuerKey, sigAlg);
+    }
+
+    /** A JDK default-algorithm trust manager over exactly these roots - the same implementation as the real default one. */
+    static javax.net.ssl.X509TrustManager trustManager(X509Certificate... roots) throws Exception {
+        java.security.KeyStore store = java.security.KeyStore.getInstance("PKCS12");
+        store.load(null, null);
+        for (int i = 0; i < roots.length; i++) {
+            store.setCertificateEntry("root" + i, roots[i]);
+        }
+        javax.net.ssl.TrustManagerFactory factory =
+                javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm());
+        factory.init(store);
+        for (javax.net.ssl.TrustManager manager : factory.getTrustManagers()) {
+            if (manager instanceof javax.net.ssl.X509TrustManager x509) {
+                return x509;
+            }
+        }
+        throw new IllegalStateException("no X509TrustManager");
+    }
+
+    static java.util.Set<java.security.cert.TrustAnchor> anchors(X509Certificate... roots) {
+        java.util.Set<java.security.cert.TrustAnchor> anchors = new java.util.HashSet<>();
+        for (X509Certificate root : roots) {
+            anchors.add(new java.security.cert.TrustAnchor(root, null));
+        }
+        return anchors;
     }
 }

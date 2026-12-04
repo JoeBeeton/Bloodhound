@@ -26,6 +26,13 @@ public final class FixtureHosts {
     public static final String TLS_SOON = "tls-soon.bh.test";
     /** Leaf issued straight from an ECDSA P-256 root that is in the fixture trust store but never served. */
     public static final String TLS_P256_CA = "tls-p256ca.bh.test";
+    /**
+     * Leaf issued by an intermediate (issued by the trusted fixture CA) that the server does not send;
+     * the leaf's AIA CA Issuers URL points at {@link #AIA}, which serves the intermediate over HTTP.
+     */
+    public static final String TLS_INCOMPLETE = "tls-incomplete.bh.test";
+    /** Plain-HTTP AIA "CA Issuers" host for TLS_INCOMPLETE. Never scanned itself; listed so it resolves and is allowlisted. */
+    public static final String AIA = "aia.bh.test";
     public static final String TLS_HSTS_NONE = "tls-hsts-none.bh.test";
     public static final String TLS_HSTS_SHORT = "tls-hsts-short.bh.test";
     public static final String TLS_HSTS_PRELOAD = "tls-hsts-preload.bh.test";
@@ -58,6 +65,8 @@ public final class FixtureHosts {
             TLS_BAD,
             TLS_SOON,
             TLS_P256_CA,
+            TLS_INCOMPLETE,
+            AIA,
             TLS_HSTS_NONE,
             TLS_HSTS_SHORT,
             TLS_HSTS_PRELOAD,

@@ -107,7 +107,10 @@ public final class CompoundRiskEngine {
      * reject (so users are trained to click through), a legacy protocol, or cleartext HTTP that
      * is never upgraded. TLS_NO_HSTS is deliberately not here: nearly every host lacks HSTS, so
      * with it this compound fired on practically every admin-console finding and said nothing
-     * the console finding didn't already say.
+     * the console finding didn't already say. TLS_CERT_CHAIN_INCOMPLETE is not here either: the
+     * certificate is valid and publicly trusted, browsers complete the chain themselves without a
+     * warning (nobody learns to click through), and clients that cannot complete it refuse to
+     * connect rather than connecting insecurely - nothing an on-path attacker can use.
      */
     static final Set<String> INTERCEPTABLE_TRANSPORT_RULES = Set.of(
             "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN",

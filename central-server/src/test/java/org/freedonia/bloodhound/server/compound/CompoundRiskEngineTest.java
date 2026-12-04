@@ -365,6 +365,17 @@ class CompoundRiskEngineTest {
         assertThat(firedRuleIds(findings)).doesNotContain("COMPOUND_INTERCEPTABLE_ADMIN_ACCESS");
     }
 
+    @Test
+    void interceptableAdmin_incompleteChainIsNotInterceptableTransport() {
+        // A valid, publicly trusted certificate: browsers complete the chain without a warning and
+        // other clients refuse to connect - nothing for an on-path attacker.
+        List<Finding> findings = List.of(
+                finding("EXPOSURE_JENKINS_SCRIPT", "CRITICAL", "EXPOSURE", "ci.example.com"),
+                finding("TLS_CERT_CHAIN_INCOMPLETE", "MEDIUM", "TLS", "ci.example.com"));
+
+        assertThat(firedRuleIds(findings)).doesNotContain("COMPOUND_INTERCEPTABLE_ADMIN_ACCESS");
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {
         "TLS_CERT_EXPIRED",

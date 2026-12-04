@@ -722,4 +722,166 @@ class TlsDecisionLogicTest {
         assertThat(TlsDecisionLogic.evaluate("example.com", r, NOW).unevaluatedRules())
                 .containsExactlyInAnyOrder(P256_RULE, PQ_RULE);
     }
+
+    // ---- TLS_CERT_CHAIN_INCOMPLETE vs TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN ----
+
+    private static final String INCOMPLETE_RULE = "TLS_CERT_CHAIN_INCOMPLETE";
+    private static final String UNTRUSTED_RULE = "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN";
+
+    private static TlsFetchResult withChain(boolean chainTrusted, ChainCompleter.Result completion) {
+        return new TlsFetchResult(
+                NOW.plus(200, ChronoUnit.DAYS), chainTrusted, "TLS_AES_128_GCM_SHA256", false, false, true,
+                "max-age=31536000; includeSubDomains", KNOWN_ISSUER, null, List.of("www.example.com"), null, null, null,
+                false, "TLSv1.3", true, null, PQ_SUPPORTED, NO_CA_KEYS, completion);
+    }
+
+    private static ChainCompleter.Result completion(ChainCompleter.Outcome outcome) {
+        boolean completed = outcome == ChainCompleter.Outcome.COMPLETED;
+        return new ChainCompleter.Result(
+                outcome,
+                "CN=Example Issuing CA,O=Example Trust",
+                1,
+                completed ? List.of(ca(CaKeyInspector.Role.INTERMEDIATE, "Example Issuing CA", "RSA 2048", false)) : List.of(),
+                completed ? ca(CaKeyInspector.Role.ROOT, "Example Root CA", "RSA 4096", false) : null,
+                List.of(),
+                "scripted");
+    }
+
+    private static RawFinding only(TlsDecisionLogic.Evaluation evaluation, String ruleId) {
+        return evaluation.findings().stream().filter(f -> f.ruleId().equals(ruleId)).findFirst().orElseThrow();
+    }
+
+    @Test
+    void incompleteChain_firesMedium_andSuppressesTheUntrustedRule() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate(
+                "www.example.com", withChain(false, completion(ChainCompleter.Outcome.COMPLETED)), NOW);
+
+        assertThat(ruleIds(evaluation.findings())).containsOnlyOnce(INCOMPLETE_RULE).doesNotContain(UNTRUSTED_RULE);
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+        RawFinding finding = only(evaluation, INCOMPLETE_RULE);
+        assertThat(finding.severity().name()).isEqualTo("MEDIUM");
+        assertThat(finding.category().name()).isEqualTo("TLS");
+        assertThat(finding.affectedAsset()).isEqualTo("www.example.com");
+        assertThat(finding.title()).contains("does not send the intermediate certificate");
+        assertThat(finding.description())
+                .contains("valid and publicly trusted")
+                .contains("it sends 1 certificate and leaves out the intermediate certificate \"Example Issuing CA\"")
+                .contains("\"Example Root CA\"")
+                .contains("Chrome")
+                .contains("API clients")
+                .contains("full chain")
+                .doesNotContain("self-signed")
+                .doesNotContain("untrusted");
+    }
+
+    @Test
+    void incompleteChain_evidence() {
+        RawFinding finding = only(TlsDecisionLogic.evaluate(
+                "www.example.com", withChain(false, completion(ChainCompleter.Outcome.COMPLETED)), NOW), INCOMPLETE_RULE);
+        assertThat(finding.evidence())
+                .containsEntry("missingIssuer", "CN=Example Issuing CA,O=Example Trust")
+                .containsEntry("servedCertificateCount", 1)
+                .containsEntry("fetchedIntermediates", List.of(java.util.Map.of(
+                        "commonName", "Example Issuing CA", "sha256Fingerprint", "AA:18")))
+                .containsEntry("root", java.util.Map.of("commonName", "Example Root CA", "sha256Fingerprint", "AA:15"))
+                .containsOnlyKeys("missingIssuer", "servedCertificateCount", "fetchedIntermediates", "root");
+    }
+
+    @Test
+    void incompleteChain_hostileNamesOnlySanitised() {
+        String hostile = "Evil\r\n<img src=x>\u0000CA" + "x".repeat(400);
+        ChainCompleter.Result c = new ChainCompleter.Result(
+                ChainCompleter.Outcome.COMPLETED,
+                "CN=" + hostile,
+                1,
+                List.of(ca(CaKeyInspector.Role.INTERMEDIATE, hostile, "RSA 2048", false)),
+                ca(CaKeyInspector.Role.ROOT, hostile, "RSA 2048", false),
+                List.of(),
+                "scripted");
+        RawFinding finding = only(TlsDecisionLogic.evaluate("www.example.com", withChain(false, c), NOW), INCOMPLETE_RULE);
+        String everything = finding.title() + finding.description() + finding.evidence();
+        assertThat(everything).doesNotContain("\r").doesNotContain("\n").doesNotContain("\u0000");
+        assertThat((String) finding.evidence().get("missingIssuer")).hasSizeLessThanOrEqualTo(256).endsWith("...");
+    }
+
+    @Test
+    void twoFetchedIntermediates_describedAsSuch() {
+        ChainCompleter.Result c = new ChainCompleter.Result(
+                ChainCompleter.Outcome.COMPLETED, "CN=Example Issuing CA", 1,
+                List.of(ca(CaKeyInspector.Role.INTERMEDIATE, "Example Issuing CA", "RSA 2048", false),
+                        ca(CaKeyInspector.Role.INTERMEDIATE, "Example Intermediate CA", "RSA 2048", false)),
+                ca(CaKeyInspector.Role.ROOT, "Example Root CA", "RSA 4096", false), List.of(), "scripted");
+        RawFinding finding = only(TlsDecisionLogic.evaluate("www.example.com", withChain(false, c), NOW), INCOMPLETE_RULE);
+        assertThat(finding.description()).contains("leaves out 2 intermediate certificates");
+        assertThat((List<?>) finding.evidence().get("fetchedIntermediates")).hasSize(2);
+    }
+
+    @org.junit.jupiter.params.ParameterizedTest
+    @org.junit.jupiter.params.provider.EnumSource(
+            value = ChainCompleter.Outcome.class, names = {"PATH_BUILT", "SELF_ISSUED", "NO_CA_ISSUERS_URL", "NOT_COMPLETED"})
+    void definiteNotIncomplete_untrustedRuleFiresHigh_incompleteEvaluated(ChainCompleter.Outcome outcome) {
+        TlsDecisionLogic.Evaluation evaluation =
+                TlsDecisionLogic.evaluate("www.example.com", withChain(false, completion(outcome)), NOW);
+
+        assertThat(ruleIds(evaluation.findings())).containsOnlyOnce(UNTRUSTED_RULE).doesNotContain(INCOMPLETE_RULE);
+        assertThat(evaluation.unevaluatedRules()).doesNotContain(INCOMPLETE_RULE);
+        RawFinding finding = only(evaluation, UNTRUSTED_RULE);
+        assertThat(finding.severity().name()).isEqualTo("HIGH");
+        assertThat(finding.evidence())
+                .containsEntry("issuer", KNOWN_ISSUER)
+                .containsEntry("missingIntermediateCheck", outcome.label());
+    }
+
+    /** Unknown which of the two it is: the HIGH rule (true as served) fires; an open incomplete-chain finding is kept. */
+    @Test
+    void fetchFailed_untrustedFires_incompleteUnevaluated() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate(
+                "www.example.com", withChain(false, completion(ChainCompleter.Outcome.FETCH_FAILED)), NOW);
+
+        assertThat(ruleIds(evaluation.findings())).contains(UNTRUSTED_RULE).doesNotContain(INCOMPLETE_RULE);
+        assertThat(evaluation.unevaluatedRules()).containsExactly(INCOMPLETE_RULE);
+        assertThat(only(evaluation, UNTRUSTED_RULE).evidence())
+                .containsEntry("missingIntermediateCheck", "missing intermediate could not be fetched");
+    }
+
+    @Test
+    void completionNotRun_untrustedFires_incompleteUnevaluated() {
+        TlsDecisionLogic.Evaluation evaluation =
+                TlsDecisionLogic.evaluate("www.example.com", withChain(false, null), NOW);
+        assertThat(ruleIds(evaluation.findings())).contains(UNTRUSTED_RULE).doesNotContain(INCOMPLETE_RULE);
+        assertThat(evaluation.unevaluatedRules()).containsExactly(INCOMPLETE_RULE);
+        assertThat(only(evaluation, UNTRUSTED_RULE).evidence()).containsEntry("missingIntermediateCheck", "not checked");
+    }
+
+    @Test
+    void trustedChain_neitherRule_bothEvaluated() {
+        TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("www.example.com", withChain(true, null), NOW);
+        assertThat(ruleIds(evaluation.findings())).doesNotContain(UNTRUSTED_RULE, INCOMPLETE_RULE);
+        assertThat(evaluation.unevaluatedRules()).isEmpty();
+    }
+
+    @Test
+    void neverBothRulesInOneEvaluation() {
+        for (ChainCompleter.Outcome outcome : ChainCompleter.Outcome.values()) {
+            List<String> ids = ruleIds(TlsDecisionLogic.evaluate(
+                    "www.example.com", withChain(false, completion(outcome)), NOW).findings());
+            assertThat(ids.contains(UNTRUSTED_RULE) ^ ids.contains(INCOMPLETE_RULE)).as(outcome.name()).isTrue();
+        }
+    }
+
+    @Test
+    void fetchFailedHost_listedUnderUnevaluatedRulesByHost() {
+        TlsAnalysisModule.HostEvaluation failed = new TlsAnalysisModule.HostEvaluation(
+                "www.example.com",
+                TlsDecisionLogic.evaluate("www.example.com", withChain(false, completion(ChainCompleter.Outcome.FETCH_FAILED)), NOW),
+                null);
+        TlsAnalysisModule.HostEvaluation fine = new TlsAnalysisModule.HostEvaluation(
+                "api.example.com",
+                TlsDecisionLogic.evaluate("api.example.com", withChain(false, completion(ChainCompleter.Outcome.COMPLETED)), NOW),
+                null);
+        java.util.Map<String, Object> metadata = TlsAnalysisModule.metadata(
+                List.of(failed, fine), List.of("www.example.com", "api.example.com"), 2);
+        assertThat(metadata.get(org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.BY_HOST_METADATA_KEY))
+                .isEqualTo(java.util.Map.of("www.example.com", List.of(INCOMPLETE_RULE)));
+    }
 }

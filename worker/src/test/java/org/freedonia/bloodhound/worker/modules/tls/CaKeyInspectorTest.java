@@ -398,4 +398,32 @@ class CaKeyInspectorTest {
         assertThat(first).isNotEmpty();
         assertThat(CaKeyInspector.defaultTrustAnchors()).isSameAs(first);
     }
+
+    // ---- walk (shared with ChainCompleter) ----
+
+    @Test
+    void walk_leafOnly_endsAtTheLeaf_noAnchor() throws Exception {
+        KeyPair rootKey = TestCertificates.rsa();
+        KeyPair midKey = TestCertificates.rsa();
+        X509Certificate root = TestCertificates.certificate(ROOT_DN, ROOT_DN, rootKey.getPublic(), rootKey.getPrivate(), true);
+        X509Certificate mid = TestCertificates.certificate(
+                INTERMEDIATE_DN, ROOT_DN, midKey.getPublic(), rootKey.getPrivate(), true);
+        X509Certificate leaf = TestCertificates.certificate(
+                LEAF_DN, INTERMEDIATE_DN, TestCertificates.rsa().getPublic(), midKey.getPrivate(), false);
+
+        CaKeyInspector.Walk incomplete = CaKeyInspector.walk(leaf, List.of(leaf), anchors(root));
+        assertThat(incomplete.anchor()).isNull();
+        assertThat(incomplete.last()).isSameAs(leaf);
+        assertThat(incomplete.intermediates()).isEmpty();
+
+        CaKeyInspector.Walk complete = CaKeyInspector.walk(leaf, List.of(leaf, mid), anchors(root));
+        assertThat(complete.anchor().getTrustedCert()).isEqualTo(root);
+        assertThat(complete.intermediates()).containsExactly(mid);
+        assertThat(complete.last()).isSameAs(mid);
+
+        // The mid is the furthest point reached when the root is not trusted.
+        CaKeyInspector.Walk untrusted = CaKeyInspector.walk(leaf, List.of(leaf, mid), Set.of());
+        assertThat(untrusted.anchor()).isNull();
+        assertThat(untrusted.last()).isSameAs(mid);
+    }
 }

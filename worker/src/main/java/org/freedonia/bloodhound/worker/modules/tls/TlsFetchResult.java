@@ -30,7 +30,40 @@ public record TlsFetchResult(
         boolean tls13Supported,
         String hstsPreloadListStatus,
         PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange,
-        CaKeyInspector.Result caCertificateKeys) {
+        CaKeyInspector.Result caCertificateKeys,
+        ChainCompleter.Result chainCompletion) {
+
+    /**
+     * chainCompletion: for a chain that did not validate (chainTrusted false), whether fetching
+     * the missing intermediates from the AIA CA Issuers URL completes it - see ChainCompleter;
+     * TLS_CERT_CHAIN_INCOMPLETE versus TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN. Null when the
+     * chain was trusted (nothing to check) or the check could not be run.
+     */
+    public TlsFetchResult(
+            Instant certNotAfter,
+            boolean chainTrusted,
+            String cipherSuite,
+            boolean tls1Supported,
+            boolean tls11Supported,
+            boolean httpsReachable,
+            String hstsHeaderValue,
+            String certIssuer,
+            String weakCipherNegotiated,
+            List<String> certDnsNames,
+            String certSignatureAlgorithm,
+            String certPublicKeyAlgorithm,
+            Integer certPublicKeyBits,
+            boolean sslv3Supported,
+            String negotiatedProtocol,
+            boolean tls13Supported,
+            String hstsPreloadListStatus,
+            PostQuantumKeyExchangeProbe.Result postQuantumKeyExchange,
+            CaKeyInspector.Result caCertificateKeys) {
+        this(certNotAfter, chainTrusted, cipherSuite, tls1Supported, tls11Supported, httpsReachable, hstsHeaderValue,
+                certIssuer, weakCipherNegotiated, certDnsNames, certSignatureAlgorithm, certPublicKeyAlgorithm,
+                certPublicKeyBits, sslv3Supported, negotiatedProtocol, tls13Supported, hstsPreloadListStatus,
+                postQuantumKeyExchange, caCertificateKeys, null);
+    }
 
     /**
      * caCertificateKeys: the CA certificates in the host's certificate path and their key types

@@ -19,7 +19,9 @@ import java.util.List;
 import java.util.Properties;
 import java.util.Vector;
 import sun.security.util.ObjectIdentifier;
+import sun.security.x509.AccessDescription;
 import sun.security.x509.AlgorithmId;
+import sun.security.x509.AuthorityInfoAccessExtension;
 import sun.security.x509.BasicConstraintsExtension;
 import sun.security.x509.CertificateAlgorithmId;
 import sun.security.x509.CertificateExtensions;
@@ -33,13 +35,15 @@ import sun.security.x509.GeneralName;
 import sun.security.x509.GeneralNames;
 import sun.security.x509.KeyUsageExtension;
 import sun.security.x509.SubjectAlternativeNameExtension;
+import sun.security.x509.URIName;
 import sun.security.x509.X500Name;
 import sun.security.x509.X509CertImpl;
 import sun.security.x509.X509CertInfo;
 
 /**
- * Writes {@code server.p12} (aliases good, bad, soon, p256ca) and {@code truststore.p12} (the RSA CA,
- * plus an ECDSA P-256 root that p256ca's leaf is issued from but does not serve).
+ * Writes {@code server.p12} (aliases good, bad, soon, p256ca, incomplete), {@code truststore.p12} (the
+ * RSA CA, plus an ECDSA P-256 root that p256ca's leaf is issued from but does not serve) and
+ * {@code intermediate.der} (the intermediate incomplete's leaf is issued from but does not serve).
  * Always regenerated so notAfter stays relative to now. Run as a Gradle JavaExec, not from the test JVM.
  */
 public final class CertMaterial {
@@ -48,6 +52,10 @@ public final class CertMaterial {
     private static final String CA_DN = "CN=BloodhoundRuleFixtureCA";
     static final String P256_CA_DN = "CN=BloodhoundRuleFixtureP256Root";
     private static final String SERVER_AUTH = "1.3.6.1.5.5.7.3.1";
+    static final String INTERMEDIATE_DN = "CN=BloodhoundRuleFixtureIntermediate";
+    /** Written next to server.p12; served by HttpResponses for FixtureHosts.AIA at INTERMEDIATE_AIA_PATH. */
+    static final String INTERMEDIATE_DER_FILE = "intermediate.der";
+    static final String INTERMEDIATE_AIA_PATH = "/intermediate.crt";
 
     public static void main(String[] args) throws Exception {
         if (args.length != 1) {
@@ -59,16 +67,19 @@ public final class CertMaterial {
         KeyPair caKey = rsa(2048);
         X500Name caName = new X500Name(CA_DN);
         Instant now = Instant.now();
+        // pathLen 1: the incomplete-chain fixture has one intermediate under this CA.
         X509Certificate caCert = sign(
                 caName,
                 caName,
                 caKey.getPublic(),
                 caKey.getPrivate(),
                 true,
+                1,
                 Date.from(now.minus(1, ChronoUnit.DAYS)),
                 Date.from(now.plus(365, ChronoUnit.DAYS)),
                 "SHA256withRSA",
-                List.of());
+                List.of(),
+                null);
 
         KeyPair goodKey = rsa(2048);
         X509Certificate good = sign(
@@ -119,6 +130,36 @@ public final class CertMaterial {
                 "SHA256withECDSA",
                 List.of(FixtureHosts.TLS_P256_CA));
 
+        // Intermediate under the trusted CA, never served: the leaf names it in its AIA CA Issuers URL.
+        KeyPair intermediateKey = rsa(2048);
+        X500Name intermediateName = new X500Name(INTERMEDIATE_DN);
+        X509Certificate intermediate = sign(
+                intermediateName,
+                caName,
+                intermediateKey.getPublic(),
+                caKey.getPrivate(),
+                true,
+                0,
+                Date.from(now.minus(1, ChronoUnit.DAYS)),
+                Date.from(now.plus(365, ChronoUnit.DAYS)),
+                "SHA256withRSA",
+                List.of(),
+                null);
+        KeyPair incompleteKey = rsa(2048);
+        X509Certificate incompleteLeaf = sign(
+                new X500Name("CN=" + FixtureHosts.TLS_INCOMPLETE),
+                intermediateName,
+                incompleteKey.getPublic(),
+                intermediateKey.getPrivate(),
+                false,
+                -1,
+                Date.from(now.minus(1, ChronoUnit.DAYS)),
+                Date.from(now.plus(90, ChronoUnit.DAYS)),
+                "SHA256withRSA",
+                List.of(FixtureHosts.TLS_INCOMPLETE),
+                "http://" + FixtureHosts.AIA + INTERMEDIATE_AIA_PATH);
+        Files.write(dir.resolve(INTERMEDIATE_DER_FILE), intermediate.getEncoded());
+
         KeyStore server = KeyStore.getInstance("PKCS12");
         server.load(null, PASSWORD);
         server.setKeyEntry("good", goodKey.getPrivate(), PASSWORD, new Certificate[] {good, caCert});
@@ -126,6 +167,8 @@ public final class CertMaterial {
         server.setKeyEntry("soon", soonKey.getPrivate(), PASSWORD, new Certificate[] {soon, caCert});
         // Leaf only: the P-256 root must be found in the trust store, not in the served chain.
         server.setKeyEntry("p256ca", p256LeafKey.getPrivate(), PASSWORD, new Certificate[] {p256Leaf});
+        // Leaf only: the intermediate must be fetched over AIA.
+        server.setKeyEntry("incomplete", incompleteKey.getPrivate(), PASSWORD, new Certificate[] {incompleteLeaf});
         try (OutputStream out = Files.newOutputStream(dir.resolve("server.p12"))) {
             server.store(out, PASSWORD);
         }
@@ -211,6 +254,23 @@ public final class CertMaterial {
             String sigAlg,
             List<String> dnsNames)
             throws Exception {
+        return sign(subject, issuer, publicKey, privateKey, ca, ca ? 0 : -1, notBefore, notAfter, sigAlg, dnsNames, null);
+    }
+
+    /** caIssuersUrl: written as the certificate's AIA CA Issuers URL when not null. */
+    private static X509Certificate sign(
+            X500Name subject,
+            X500Name issuer,
+            PublicKey publicKey,
+            PrivateKey privateKey,
+            boolean ca,
+            int pathLen,
+            Date notBefore,
+            Date notAfter,
+            String sigAlg,
+            List<String> dnsNames,
+            String caIssuersUrl)
+            throws Exception {
         X509CertInfo info = new X509CertInfo();
         info.setVersion(new CertificateVersion(CertificateVersion.V3));
         info.setSerialNumber(new CertificateSerialNumber(new BigInteger(64, new SecureRandom())));
@@ -223,7 +283,7 @@ public final class CertMaterial {
         CertificateExtensions extensions = new CertificateExtensions();
         extensions.setExtension(
                 BasicConstraintsExtension.NAME,
-                new BasicConstraintsExtension(Boolean.valueOf(ca), ca, ca ? 0 : -1));
+                new BasicConstraintsExtension(Boolean.valueOf(ca), ca, ca ? pathLen : -1));
         boolean[] usage = new boolean[9];
         if (ca) {
             usage[5] = true;
@@ -246,6 +306,12 @@ public final class CertMaterial {
             extensions.setExtension(
                     SubjectAlternativeNameExtension.NAME,
                     new SubjectAlternativeNameExtension(Boolean.FALSE, names));
+        }
+        if (caIssuersUrl != null) {
+            extensions.setExtension(
+                    AuthorityInfoAccessExtension.NAME,
+                    new AuthorityInfoAccessExtension(List.of(new AccessDescription(
+                            AccessDescription.Ad_CAISSUERS_Id, new GeneralName(new URIName(caIssuersUrl))))));
         }
         info.setExtensions(extensions);
         return X509CertImpl.newSigned(info, privateKey, sigAlg);

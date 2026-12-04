@@ -57,6 +57,8 @@ public final class TlsDecisionLogic {
             "identrust");
 
     static final String NO_POST_QUANTUM_RULE = "TLS_NO_POST_QUANTUM_KEY_EXCHANGE";
+    static final String UNTRUSTED_CHAIN_RULE = "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN";
+    static final String CHAIN_INCOMPLETE_RULE = "TLS_CERT_CHAIN_INCOMPLETE";
     static final String ECDSA_P256_CA_RULE = EcdsaP256CaDistrust.RULE_ID;
 
     /** Most matching CA certificates listed in one TLS_CERT_CHAIN_ECDSA_P256_CA finding's evidence. */
@@ -95,17 +97,7 @@ public final class TlsDecisionLogic {
         }
 
         if (!r.chainTrusted()) {
-            // issuer/certificateNames come off the leaf cert captured by the permissive handshake,
-            // independent of chainTrusted (a separate default-trust-store connection) - populated in
-            // every real fetch. Previously shipped as Map.of() - a HIGH finding with no issuer/chain
-            // detail wasn't actionable from the UI.
-            findings.add(finding(
-                    "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN",
-                    Severity.HIGH,
-                    hostname,
-                    Map.of(
-                            "issuer", r.certIssuer() == null ? "unknown" : r.certIssuer(),
-                            "certificateNames", r.certDnsNames() == null ? List.of() : r.certDnsNames())));
+            untrustedOrIncompleteChain(hostname, r, findings, unevaluated);
         }
 
         // "<host>: <protocol>" (the cookie rules' "<host>: <name>" convention), not the bare protocol
@@ -246,6 +238,94 @@ public final class TlsDecisionLogic {
         }
 
         return new Evaluation(findings, Set.copyOf(unevaluated));
+    }
+
+    /**
+     * A chain the default trust store rejected is one of two findings, never both, decided by
+     * ChainCompleter:
+     *
+     * <ul>
+     *   <li>COMPLETED - fetching the missing intermediate(s) from the AIA CA Issuers URL gives a
+     *       chain that validates: TLS_CERT_CHAIN_INCOMPLETE (MEDIUM) only.
+     *   <li>FETCH_FAILED, or the check did not run (null) - unknown which of the two it is:
+     *       TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN fires (the chain as served does not validate,
+     *       which is true either way), and TLS_CERT_CHAIN_INCOMPLETE is marked unevaluated so an
+     *       open incomplete-chain finding is kept rather than resolved and later re-created. A
+     *       host is therefore never left with neither finding open; it has both only while the
+     *       fetch keeps failing for a host already reported incomplete, and the first scan whose
+     *       fetch succeeds (or fails definitively) resolves one of them.
+     *   <li>Anything else (self-signed, no CA Issuers URL, fetched and still invalid, or the
+     *       served chain already reaches a root) - TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN, and
+     *       TLS_CERT_CHAIN_INCOMPLETE is evaluated (an open one resolves).
+     * </ul>
+     *
+     * A trusted chain is evaluated for both and fires neither.
+     */
+    private static void untrustedOrIncompleteChain(
+            String hostname, TlsFetchResult r, List<RawFinding> findings, Set<String> unevaluated) {
+        ChainCompleter.Result completion = r.chainCompletion();
+        if (completion != null && completion.outcome() == ChainCompleter.Outcome.COMPLETED) {
+            try {
+                findings.add(chainIncompleteFinding(hostname, completion));
+                return;
+            } catch (RuntimeException e) {
+                completion = null; // treated as not checked, below
+            }
+        }
+        // issuer/certificateNames come off the leaf cert captured by the permissive handshake,
+        // independent of chainTrusted (a separate default-trust-store connection) - populated in
+        // every real fetch. Previously shipped as Map.of() - a HIGH finding with no issuer/chain
+        // detail wasn't actionable from the UI.
+        findings.add(finding(
+                UNTRUSTED_CHAIN_RULE,
+                Severity.HIGH,
+                hostname,
+                Map.of(
+                        "issuer", r.certIssuer() == null ? "unknown" : r.certIssuer(),
+                        "certificateNames", r.certDnsNames() == null ? List.of() : r.certDnsNames(),
+                        "missingIntermediateCheck",
+                        completion == null ? "not checked" : completion.outcome().label())));
+        if (completion == null || completion.outcome() == ChainCompleter.Outcome.FETCH_FAILED) {
+            unevaluated.add(CHAIN_INCOMPLETE_RULE);
+        }
+    }
+
+    /**
+     * TLS_CERT_CHAIN_INCOMPLETE. Every certificate-derived string is already sanitised
+     * (ChainCompleter.Result, CaKeyInspector.CaCertificate). The AIA URL itself is not reported.
+     */
+    static RawFinding chainIncompleteFinding(String hostname, ChainCompleter.Result completion) {
+        List<Map<String, Object>> fetched = completion.fetched().stream()
+                .map(ca -> Map.<String, Object>of(
+                        "commonName", ca.commonName(), "sha256Fingerprint", ca.sha256Fingerprint()))
+                .toList();
+        CaKeyInspector.CaCertificate root = completion.root();
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("missingIssuer", completion.missingIssuer() == null ? "unknown" : completion.missingIssuer());
+        evidence.put("servedCertificateCount", completion.servedCertificates());
+        evidence.put("fetchedIntermediates", fetched);
+        evidence.put("root", root == null
+                ? Map.of("commonName", "unknown", "sha256Fingerprint", "unknown")
+                : Map.of("commonName", root.commonName(), "sha256Fingerprint", root.sha256Fingerprint()));
+
+        int served = completion.servedCertificates();
+        String missing = completion.fetched().isEmpty()
+                ? "the intermediate certificate"
+                : completion.fetched().size() == 1
+                        ? "the intermediate certificate \"" + completion.fetched().get(0).commonName() + "\""
+                        : completion.fetched().size() + " intermediate certificates (\""
+                                + completion.fetched().get(0).commonName() + "\" and more)";
+        String description = "The certificate for this host is valid and publicly trusted, but the server does not "
+                + "send the intermediate certificate(s) that link it to the trusted root"
+                + (root == null ? "" : " \"" + root.commonName() + "\"") + ": it sends " + served
+                + (served == 1 ? " certificate" : " certificates") + " and leaves out " + missing + ". Browsers such "
+                + "as Chrome usually cope by fetching the missing certificate themselves, but API clients, "
+                + "command-line tools (curl, OpenSSL), many mobile apps and other software do not, and fail to "
+                + "connect. Configure the server or load balancer to serve the full chain - the certificate "
+                + "followed by its intermediates, which the CA supplies as a bundle.";
+        String[] copy = COPY.get(CHAIN_INCOMPLETE_RULE);
+        return new RawFinding(
+                CHAIN_INCOMPLETE_RULE, Severity.MEDIUM, Category.TLS, copy[0], description, hostname, evidence);
     }
 
     /**
@@ -424,6 +504,14 @@ public final class TlsDecisionLogic {
                     new String[] {
                         "Untrusted or self-signed TLS certificate chain",
                         "The certificate chain does not validate against a public trust root."
+                    }),
+            Map.entry(CHAIN_INCOMPLETE_RULE,
+                    new String[] {
+                        "Incomplete certificate chain: server does not send the intermediate certificate",
+                        "The certificate for this host is valid and publicly trusted, but the server does not send "
+                                + "the intermediate certificate(s) that link it to the trusted root. Browsers such as "
+                                + "Chrome usually cope by fetching the missing certificate themselves, but API clients, "
+                                + "command-line tools, many mobile apps and other software do not, and fail to connect."
                     }),
             Map.entry("TLS_WEAK_PROTOCOL_SUPPORTED",
                     new String[] {"Legacy TLS protocol supported", "The server accepted a handshake using a deprecated TLS protocol version."}),

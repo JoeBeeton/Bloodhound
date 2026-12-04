@@ -103,7 +103,12 @@ public final class TlsGradeCalculator {
                         "TLS_POODLE_VULNERABLE" -> RANK_F;
                 case "TLS_WEAK_PROTOCOL_SUPPORTED" -> "SSLv3".equals(f.protocol()) ? RANK_F : RANK_B;
                 case "TLS_WEAK_CIPHER_SUITE" -> weakCipherCap(f.cipherSuite());
-                case "TLS_NO_FORWARD_SECRECY", "TLS_CERT_SIGNATURE_ALGORITHM_WEAK", "TLS_CT_UNEXPECTED_ISSUER" -> RANK_B;
+                // Incomplete chain: SSL Labs caps "Chain issues: Incomplete" at B. Browsers that fetch
+                // the missing intermediate still connect; other clients do not.
+                case "TLS_NO_FORWARD_SECRECY",
+                        "TLS_CERT_SIGNATURE_ALGORITHM_WEAK",
+                        "TLS_CT_UNEXPECTED_ISSUER",
+                        "TLS_CERT_CHAIN_INCOMPLETE" -> RANK_B;
                 case "TLS_CERT_KEY_TOO_SHORT" -> RANK_C;
                 case "TLS_1_3_NOT_SUPPORTED" -> RANK_A_MINUS;
                 case EcdsaP256CaDistrust.RULE_ID -> EcdsaP256CaDistrust.distrustedAt(now) ? RANK_F : null;

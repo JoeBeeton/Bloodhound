@@ -78,6 +78,9 @@ public final class HttpResponses {
             return text(301, "text/plain", "moved\n", "Location", "https://" + FixtureHosts.HEADERS_MISSING + "/",
                     "Server", "nginx/1.18.0");
         }
+        if (FixtureHosts.AIA.equals(host)) {
+            return aiaHost(tls, path);
+        }
         if (host.startsWith("tls-")) {
             return tlsHost(host);
         }
@@ -289,6 +292,20 @@ public final class HttpResponses {
             return bytes(200, "application/pdf", REPORT_PDF);
         }
         return text(200, "text/html", "<html><a href=\"/files/report.pdf\">report</a></html>");
+    }
+
+    /** The intermediate TLS_INCOMPLETE's server leaves out, as DER over plain HTTP - as a CA publishes it. */
+    private static Response aiaHost(boolean tls, String path) {
+        if (tls || !CertMaterial.INTERMEDIATE_AIA_PATH.equals(path)) {
+            return text(404, "text/plain", "not-found\n");
+        }
+        try {
+            byte[] der = java.nio.file.Files.readAllBytes(java.nio.file.Path.of(
+                    System.getProperty("bloodhound.rule.fixture.dir"), CertMaterial.INTERMEDIATE_DER_FILE));
+            return bytes(200, "application/pkix-cert", der);
+        } catch (Exception e) {
+            return text(500, "text/plain", "fixture intermediate missing\n");
+        }
     }
 
     private static Response tlsHost(String host) {

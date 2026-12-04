@@ -61,6 +61,32 @@ class TlsGradeCalculatorTest {
                 .isEqualTo("F");
     }
 
+    /** SSL Labs caps "Chain issues: Incomplete" at B - between a clean chain and an untrusted one (F). */
+    @Test
+    void incompleteChain_cappedAtB_withAFactor() {
+        TlsGradeCalculator.Result result = TlsGradeCalculator.calculate(List.of(
+                new TlsFindingRow("TLS_CERT_CHAIN_INCOMPLETE", "Incomplete certificate chain", null, null)));
+        assertThat(result.grade()).isEqualTo("B");
+        assertThat(result.factors()).singleElement().satisfies(f -> {
+            assertThat(f.ruleId()).isEqualTo("TLS_CERT_CHAIN_INCOMPLETE");
+            assertThat(f.impact()).isEqualTo("Caps grade at B");
+        });
+    }
+
+    @Test
+    void incompleteChainPlusTls13Missing_stillB_andUntrustedChainStillF() {
+        assertThat(TlsGradeCalculator.calculate(List.of(
+                        new TlsFindingRow("TLS_CERT_CHAIN_INCOMPLETE", "title", null, null),
+                        new TlsFindingRow("TLS_1_3_NOT_SUPPORTED", "title", null, null)))
+                .grade())
+                .isEqualTo("B");
+        assertThat(TlsGradeCalculator.calculate(List.of(
+                        new TlsFindingRow("TLS_CERT_CHAIN_INCOMPLETE", "title", null, null),
+                        new TlsFindingRow("TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN", "title", null, null)))
+                .grade())
+                .isEqualTo("F");
+    }
+
     @Test
     void hostnameMismatch_gradeF() {
         assertThat(TlsGradeCalculator.calculate(

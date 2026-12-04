@@ -34,9 +34,11 @@ import org.slf4j.LoggerFactory;
  * Lists the CA certificates in a host's certificate path and whether each one's own key is ECDSA
  * P-256 - the input to TLS_CERT_CHAIN_ECDSA_P256_CA. No network access: the path runs from the
  * leaf through the served certificates to a root in the JVM's default trust store (see
- * {@link #resolveTrustAnchor}); served certificates off that path are ignored. Missing
- * intermediates are not fetched (no AIA chasing), so when no path to a trusted root can be built
- * every served CA certificate is listed instead.
+ * {@link #resolveTrustAnchor}); served certificates off that path are ignored. This class fetches
+ * nothing. When no path to a trusted root can be built every served CA certificate is listed
+ * instead - unless ChainCompleter fetched and verified the missing intermediates, in which case
+ * TlsFetcher passes them in after the served certificates and the completed path is listed (see
+ * TlsFetcher#fetch).
  *
  * <p>The chain comes from the scanned server and may be hostile: every subject name is reduced by
  * {@link ServerText#sanitize} (in {@link CaCertificate}'s constructor), the number of certificates
@@ -61,6 +63,8 @@ public final class CaKeyInspector {
     private static final ECParameterSpec P256 = namedCurve(P256_OID);
 
     private static volatile Set<TrustAnchor> defaultTrustAnchors;
+
+    private static volatile X509TrustManager defaultTrustManager;
 
     private CaKeyInspector() {}
 
@@ -89,8 +93,9 @@ public final class CaKeyInspector {
     }
 
     /**
-     * caCertificates: when a path to a trust anchor was built, the served CA certificates on that
-     * path (INTERMEDIATE, in path order) then the anchor (ROOT, served or not) - served
+     * caCertificates: when a path to a trust anchor was built, the CA certificates on that path
+     * (INTERMEDIATE, in path order: served ones, plus any intermediates ChainCompleter fetched
+     * and TlsFetcher passed in) then the anchor (ROOT, served or not) - served
      * certificates off the path are ignored, as browsers ignore them. When no path could be built
      * (pathToTrustedRootBuilt false: an incomplete or private chain), every CA certificate the
      * server sent after the leaf, in the order sent; an unserved root cannot be seen then. The
@@ -163,34 +168,51 @@ public final class CaKeyInspector {
     }
 
     /**
-     * Walks up from the leaf "trusted first", as OpenSSL does by default: at each step, if a trust
-     * anchor issued the current certificate (same subject as its issuer, and the anchor's key
-     * verifies its signature) the path ends there; otherwise the next certificate is a served one
-     * that issued it. So a served cross-certificate for a root the trust store already holds is
-     * not followed up to the older root that cross-signed it. The JDK's PKIX CertPathBuilder does
-     * follow it: checked against well-known public sites it resolved the older cross-signing root
-     * for several of them (e.g. ISRG Root X1 instead of X2) where OpenSSL stops at the newer one.
-     * Validity dates, revocation and path constraints are not checked: this only identifies which
-     * root the chain leads to (TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN judges trust). Only served
-     * certificates and the trust store are used; nothing is fetched. Each served certificate is
-     * visited at most once, so an issuer cycle ends. Null when no anchor is reached.
+     * The served-only walk (see {@link #walk}) as a path to a trust anchor, or null when it does
+     * not reach one.
      */
     private static TrustPath resolveTrustAnchor(List<X509Certificate> served, Set<TrustAnchor> anchors) {
         if (anchors == null || anchors.isEmpty()) {
             return null;
         }
-        X509Certificate current = served.get(0);
+        Walk walk = walk(served.get(0), served, anchors);
+        return walk.anchor() == null ? null : new TrustPath(walk.intermediates(), walk.anchor());
+    }
+
+    /**
+     * Walks up from the leaf "trusted first", as OpenSSL does by default: at each step, if a trust
+     * anchor issued the current certificate (same subject as its issuer, and the anchor's key
+     * verifies its signature) the path ends there; otherwise the next certificate is a candidate
+     * that issued it (the first one, in list order). So a served cross-certificate for a root the
+     * trust store already holds is not followed up to the older root that cross-signed it. The
+     * JDK's PKIX CertPathBuilder does follow it: checked against well-known public sites it
+     * resolved the older cross-signing root for several of them (e.g. ISRG Root X1 instead of X2)
+     * where OpenSSL stops at the newer one. Validity dates, revocation and path constraints are
+     * not checked: this only identifies which root the chain leads to (trust itself is judged by
+     * the JDK's trust manager - see TlsFetcher#isChainTrusted and ChainCompleter). Nothing is
+     * fetched here: the candidates are the served certificates, plus, for ChainCompleter only,
+     * intermediates it fetched and checked. Each candidate is visited at most once, so an issuer
+     * cycle ends.
+     *
+     * @param candidates certificates the walk may step through; the leaf may be among them
+     * @return the certificates walked after the leaf, the anchor reached (null when none was) and
+     *     the last certificate reached - the leaf when nothing issued it, otherwise the
+     *     certificate whose issuer could not be found (the one to complete from)
+     */
+    static Walk walk(X509Certificate leaf, List<X509Certificate> candidates, Set<TrustAnchor> anchors) {
+        X509Certificate current = leaf;
         Set<X509Certificate> visited = new HashSet<>();
         visited.add(current);
         List<X509Certificate> walked = new ArrayList<>();
-        for (int step = 0; step < served.size(); step++) {
-            for (TrustAnchor anchor : anchors) {
+        Set<TrustAnchor> trusted = anchors == null ? Set.of() : anchors;
+        for (int step = 0; step <= candidates.size(); step++) {
+            for (TrustAnchor anchor : trusted) {
                 if (issuedBy(current, anchorSubject(anchor), anchorKey(anchor))) {
-                    return new TrustPath(List.copyOf(walked), anchor);
+                    return new Walk(List.copyOf(walked), anchor, current);
                 }
             }
             X509Certificate next = null;
-            for (X509Certificate candidate : served) {
+            for (X509Certificate candidate : candidates) {
                 if (candidate != null
                         && !visited.contains(candidate)
                         && issuedBy(current, candidate.getSubjectX500Principal(), candidate.getPublicKey())) {
@@ -199,28 +221,31 @@ public final class CaKeyInspector {
                 }
             }
             if (next == null) {
-                return null;
+                break;
             }
             visited.add(next);
             walked.add(next);
             current = next;
         }
-        return null;
+        return new Walk(List.copyOf(walked), null, current);
     }
+
+    /** See {@link #walk}. anchor is null when the walk did not reach one. */
+    record Walk(List<X509Certificate> intermediates, TrustAnchor anchor, X509Certificate last) {}
 
     /** intermediates: the served certificates walked after the leaf, in path order; anchor: where the walk ended. */
     private record TrustPath(List<X509Certificate> intermediates, TrustAnchor anchor) {}
 
-    private static X500Principal anchorSubject(TrustAnchor anchor) {
+    static X500Principal anchorSubject(TrustAnchor anchor) {
         return anchor.getTrustedCert() != null ? anchor.getTrustedCert().getSubjectX500Principal() : anchor.getCA();
     }
 
-    private static PublicKey anchorKey(TrustAnchor anchor) {
+    static PublicKey anchorKey(TrustAnchor anchor) {
         return anchor.getTrustedCert() != null ? anchor.getTrustedCert().getPublicKey() : anchor.getCAPublicKey();
     }
 
     /** Names match and the signature verifies - the name check first, so only plausible issuers cost a verification. */
-    private static boolean issuedBy(X509Certificate cert, X500Principal issuerSubject, PublicKey issuerKey) {
+    static boolean issuedBy(X509Certificate cert, X500Principal issuerSubject, PublicKey issuerKey) {
         if (issuerSubject == null || issuerKey == null || !issuerSubject.equals(cert.getIssuerX500Principal())) {
             return false;
         }
@@ -232,7 +257,7 @@ public final class CaKeyInspector {
         }
     }
 
-    private static CaCertificate describe(Role role, X509Certificate cert) throws Exception {
+    static CaCertificate describe(Role role, X509Certificate cert) throws Exception {
         PublicKey key = cert.getPublicKey();
         return new CaCertificate(
                 role,
@@ -327,16 +352,30 @@ public final class CaKeyInspector {
         if (cached != null) {
             return cached;
         }
+        Set<TrustAnchor> anchors = new HashSet<>();
+        for (X509Certificate ca : defaultTrustManager().getAcceptedIssuers()) {
+            anchors.add(new TrustAnchor(ca, null));
+        }
+        defaultTrustAnchors = Set.copyOf(anchors);
+        return defaultTrustAnchors;
+    }
+
+    /**
+     * The X509TrustManager an {@code SSLContext} initialised with no trust managers uses - the one
+     * TlsFetcher#isChainTrusted's handshake validates with. Same factory algorithm, same default
+     * trust store. Loaded once.
+     */
+    static X509TrustManager defaultTrustManager() throws Exception {
+        X509TrustManager cached = defaultTrustManager;
+        if (cached != null) {
+            return cached;
+        }
         TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
         factory.init((KeyStore) null);
         for (TrustManager manager : factory.getTrustManagers()) {
             if (manager instanceof X509TrustManager x509) {
-                Set<TrustAnchor> anchors = new HashSet<>();
-                for (X509Certificate ca : x509.getAcceptedIssuers()) {
-                    anchors.add(new TrustAnchor(ca, null));
-                }
-                defaultTrustAnchors = Set.copyOf(anchors);
-                return defaultTrustAnchors;
+                defaultTrustManager = x509;
+                return x509;
             }
         }
         throw new KeyStoreException("no X509TrustManager in the default TrustManagerFactory");

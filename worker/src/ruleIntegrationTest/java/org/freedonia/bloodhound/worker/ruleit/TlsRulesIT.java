@@ -95,7 +95,15 @@ class TlsRulesIT {
                 "TLS_CERT_HOSTNAME_MISMATCH",
                 "TLS_CT_UNEXPECTED_ISSUER",
                 "TLS_1_3_NOT_SUPPORTED");
-        ScanSupport.assertAbsent(result, "TLS_CERT_EXPIRING_SOON", "TLS_NO_HSTS", "TLS_HSTS_SHORT_MAX_AGE");
+        // Self-signed: nothing to fetch, so never the incomplete-chain rule.
+        ScanSupport.assertAbsent(
+                result, "TLS_CERT_EXPIRING_SOON", "TLS_NO_HSTS", "TLS_HSTS_SHORT_MAX_AGE", "TLS_CERT_CHAIN_INCOMPLETE");
+        assertThat(result.findings().stream()
+                        .filter(f -> f.ruleId().equals("TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN"))
+                        .findFirst()
+                        .orElseThrow()
+                        .evidence())
+                .containsEntry("missingIntermediateCheck", "chain ends in a self-signed certificate");
         Properties material = material();
         String sig = material.getProperty("badSigAlg", "");
         int bits = Integer.parseInt(material.getProperty("badKeyBits", "0"));
@@ -136,6 +144,34 @@ class TlsRulesIT {
         java.util.Map<?, ?> ca = (java.util.Map<?, ?>) cas.get(0);
         assertThat(ca.get("role")).isEqualTo("root");
         assertThat(ca.get("commonName")).isEqualTo("BloodhoundRuleFixtureP256Root");
+        assertThat(result.rawMetadata()).doesNotContainKey(
+                org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.BY_HOST_METADATA_KEY);
+    }
+
+    @Test
+    void leafOnlyChainCompletedOverAia_incompleteChainNotUntrusted() throws Exception {
+        ModuleResult result = ScanSupport.run(new TlsAnalysisModule(), FixtureHosts.TLS_INCOMPLETE);
+        ScanSupport.assertRules(result, "TLS_CERT_CHAIN_INCOMPLETE", "TLS_CT_UNEXPECTED_ISSUER", "TLS_1_3_NOT_SUPPORTED");
+        ScanSupport.assertAsset(result, "TLS_CERT_CHAIN_INCOMPLETE", FixtureHosts.TLS_INCOMPLETE);
+        ScanSupport.assertAbsent(
+                result,
+                "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN",
+                "TLS_CERT_HOSTNAME_MISMATCH",
+                "TLS_CERT_EXPIRED",
+                "TLS_CERT_CHAIN_ECDSA_P256_CA");
+        RawFinding finding = result.findings().stream()
+                .filter(f -> f.ruleId().equals("TLS_CERT_CHAIN_INCOMPLETE"))
+                .findFirst()
+                .orElseThrow();
+        assertThat(finding.severity()).isEqualTo(Severity.MEDIUM);
+        assertThat(finding.evidence())
+                .containsEntry("servedCertificateCount", 1)
+                .containsEntry("missingIssuer", CertMaterial.INTERMEDIATE_DN);
+        java.util.List<?> fetched = (java.util.List<?>) finding.evidence().get("fetchedIntermediates");
+        assertThat(fetched).hasSize(1);
+        assertThat(((java.util.Map<?, ?>) fetched.get(0)).get("commonName")).isEqualTo("BloodhoundRuleFixtureIntermediate");
+        assertThat(((java.util.Map<?, ?>) finding.evidence().get("root")).get("commonName"))
+                .isEqualTo("BloodhoundRuleFixtureCA");
         assertThat(result.rawMetadata()).doesNotContainKey(
                 org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.BY_HOST_METADATA_KEY);
     }
