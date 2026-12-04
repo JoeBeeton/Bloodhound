@@ -6,6 +6,7 @@ import java.util.List;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
+import org.freedonia.bloodhound.worker.modules.ThirdPartyEvidence;
 import org.junit.jupiter.api.Test;
 
 class ZapAlertMapperTest {
@@ -87,14 +88,9 @@ class ZapAlertMapperTest {
                 .containsEntry("confidence", "High");
     }
 
-    /**
-     * A security review found param/evidence copied verbatim - ZAP's "evidence" field is
-     * deliberately the exact matched substring from the request/response (here, a reflected
-     * payload; in other alerts, a token or cookie value), so neither it nor "param" should appear
-     * literally anywhere in the finding.
-     */
+    /** The matched text is the finding: a reflected payload is shown as ZAP captured it. */
     @Test
-    void paramAndEvidence_areRedactedNotCopiedVerbatim() {
+    void paramAndEvidence_areShownAsCaptured() {
         ZapAlert alert = new ZapAlert(
                 "40012",
                 "Cross Site Scripting (Reflected)",
@@ -103,20 +99,74 @@ class ZapAlertMapperTest {
                 "XSS description",
                 "Sanitize user input",
                 "https://owasp.org/xss",
-                "http://juiceshop.local/search?q=%3Cscript%3E",
+                "http://app.example.com/search?q=%3Cscript%3E",
                 "q",
                 "<script>alert(1)</script>",
                 null);
 
-        List<RawFinding> findings = ZapAlertMapper.map(List.of(alert));
+        RawFinding finding = ZapAlertMapper.map(List.of(alert)).get(0);
 
-        // "q" itself is short enough it couldn't leak much either way, but this confirms every
-        // value goes through the same redaction path unconditionally, not just long/risky ones.
-        assertThat(findings.get(0).evidence().get("param")).asString().contains("[redacted,");
-        assertThat(findings.get(0).evidence().get("evidence"))
-                .asString()
-                .doesNotContain("<script>alert(1)</script>")
-                .contains("[redacted,");
+        assertThat(finding.evidence()).containsEntry("param", "q").containsEntry("evidence", "<script>alert(1)</script>");
+    }
+
+    /**
+     * A version-leak alert's whole point is the header value; it used to be stored as a hash.
+     * (10037, X-Powered-By: 10036's Server-header twin is dropped as HEADER_SERVER_BANNER_VERBOSE's
+     * duplicate, see NativeRuleDuplicates.)
+     */
+    @Test
+    void versionLeak_showsTheHeaderValue() {
+        ZapAlert alert = new ZapAlert(
+                "10037", "Server Leaks Information via \"X-Powered-By\" HTTP Response Header Field(s)", "Low",
+                "Medium", "desc", "sol", "ref", "https://app.example.com/", "", "X-Powered-By: PHP/8.1.2", null);
+
+        RawFinding finding = ZapAlertMapper.map(List.of(alert)).get(0);
+
+        assertThat(finding.evidence()).containsEntry("evidence", "X-Powered-By: PHP/8.1.2");
+    }
+
+    @Test
+    void credentialInEvidence_isMaskedInPlace() {
+        ZapAlert alert = new ZapAlert(
+                "10111", "Authentication Request Identified", "Informational", "High", "desc", "sol", "ref",
+                "https://app.example.com/login", "user",
+                "Authorization: Bearer not-a-real-token-just-a-test-fixture", null);
+
+        String evidence = (String) ZapAlertMapper.map(List.of(alert)).get(0).evidence().get("evidence");
+
+        assertThat(evidence).startsWith("Authorization: Bearer ").doesNotContain("real-token-just-a-test");
+    }
+
+    @Test
+    void controlCharactersAndEscapesAreStripped_lengthCapped() {
+        ZapAlert alert = new ZapAlert(
+                "10023", "Information Disclosure - Debug Error Messages", "Low", "Medium", "desc", "sol", "ref",
+                "https://app.example.com/", "", "\u001b[31mFatal\u001b[0m error\u0000 \u00e9t\u00e9\r\nline2"
+                        + "x".repeat(5000), null);
+
+        String evidence = (String) ZapAlertMapper.map(List.of(alert)).get(0).evidence().get("evidence");
+
+        assertThat(evidence).startsWith("Fatal error \u00e9t\u00e9\nline2xxx").endsWith("...[truncated]");
+        assertThat(evidence).hasSize(ThirdPartyEvidence.MAX_EVIDENCE_CHARS);
+    }
+
+    /** ZAP's PII alerts: the evidence is the personal data, so none of it is stored. */
+    @Test
+    void personalDataAlert_evidenceMaskedWhole_paramNameKept() {
+        ZapAlert pii = new ZapAlert(
+                "10062", "PII Disclosure", "High", "High", "desc", "sol", "ref", "https://app.example.com/account",
+                "", "4111111111111111", null);
+        ZapAlert inUrl = new ZapAlert(
+                "10024", "Information Disclosure - Sensitive Information in URL", "Informational", "Medium", "desc",
+                "sol", "ref", "https://app.example.com/?email=someone@example.com", "email", "someone@example.com",
+                null);
+
+        List<RawFinding> findings = ZapAlertMapper.map(List.of(pii, inUrl));
+
+        assertThat(findings.get(0).evidence()).containsEntry("evidence", "[personal data masked, 16 chars]");
+        assertThat(findings.get(1).evidence())
+                .containsEntry("evidence", "[personal data masked, 19 chars]")
+                .containsEntry("param", "email");
     }
 
     @Test

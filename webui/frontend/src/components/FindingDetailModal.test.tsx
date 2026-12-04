@@ -91,6 +91,23 @@ describe("FindingDetailModal - evidence", () => {
     expect(screen.getByText("javascript:alert(1)")).toBeInTheDocument();
   });
 
+  it("never linkifies text a scanned server chose (ZAP/nuclei evidence), even when http(s)-shaped", () => {
+    renderModal(
+      finding({
+        evidence: {
+          evidence: "https://phish.example.com/login",
+          param: "https://phish.example.com/p",
+          curlCommand: "https://phish.example.com/c",
+          extractedResults: ["https://phish.example.com/x"],
+        },
+      }),
+    );
+
+    expect(screen.queryByRole("link")).not.toBeInTheDocument();
+    expect(screen.getByText("https://phish.example.com/login")).toBeInTheDocument();
+    expect(screen.getByText("https://phish.example.com/x")).toBeInTheDocument();
+  });
+
   it("renders a URL-shaped affectedAsset (ZAP/Nuclei findings) as a clickable link", () => {
     renderModal(finding({ affectedAsset: "https://example.com/actuator/health" }));
 

@@ -91,25 +91,33 @@ class NucleiFindingMapperTest {
         assertThat(f.evidence()).containsEntry("cveId", "CVE-2021-12345");
     }
 
-    /**
-     * A security review found curlCommand/extractedResults copied verbatim - nuclei's exposure
-     * templates are deliberately written to pull out tokens, keys, and file snippets, and this
-     * mapper was the one place in the pipeline still showing them in full. Neither the raw value
-     * ("curl ..." / "v1.2.3") nor any literal substring of it should appear anywhere in the
-     * finding's evidence.
-     */
+    /** The extracted version is what the template reports; the curl command keeps everything but the credential. */
     @Test
-    void curlCommandAndExtractedResults_areRedactedNotCopiedVerbatim() {
+    void extractedResultsShownAsCaptured_curlCommandKeepsAllButTheCredential() {
         NucleiFinding result = new NucleiFinding(
                 "cve-2021-12345", "Some CVE", "critical", "desc", "example.com", "http://example.com",
-                null, List.of("v1.2.3"), "curl -H 'Authorization: Bearer s3cr3t'", "CVE-2021-12345", null);
+                null, List.of("v1.2.3"),
+                "curl -X 'GET' -H 'Authorization: Bearer s3cr3t' -H 'Cookie: theme=dark; sid=fixture-session-value'"
+                        + " 'http://example.com/api'",
+                "CVE-2021-12345", null);
         RawFinding f = NucleiFindingMapper.map(List.of(result)).get(0);
 
-        assertThat(f.evidence().get("curlCommand")).asString().doesNotContain("s3cr3t").contains("[redacted,");
+        assertThat(f.evidence().get("curlCommand"))
+                .isEqualTo("curl -X 'GET' -H 'Authorization: Bearer ******' -H 'Cookie: theme=****; sid=" + "*".repeat(21) + "'"
+                        + " 'http://example.com/api'");
+        assertThat(f.evidence().get("extractedResults")).isEqualTo(List.of("v1.2.3"));
+    }
+
+    @Test
+    void extractedResults_capEntriesWithAVisibleMarker() {
+        List<String> many = java.util.stream.IntStream.range(0, 25).mapToObj(i -> "/path/" + i).toList();
+        NucleiFinding result = new NucleiFinding(
+                "some-template", "Some", "info", "desc", "example.com", "http://example.com",
+                null, many, null, null, null);
         @SuppressWarnings("unchecked")
-        List<String> extracted = (List<String>) f.evidence().get("extractedResults");
-        assertThat(extracted).hasSize(1);
-        assertThat(extracted.get(0)).doesNotContain("v1.2.3").contains("[redacted,");
+        List<String> extracted = (List<String>) NucleiFindingMapper.map(List.of(result)).get(0).evidence().get("extractedResults");
+
+        assertThat(extracted).hasSize(21).startsWith("/path/0").endsWith("[5 more not shown]");
     }
 
     /** waf-detect's matcher name IS the vendor identified - see NucleiFindingMapper's own comment. */

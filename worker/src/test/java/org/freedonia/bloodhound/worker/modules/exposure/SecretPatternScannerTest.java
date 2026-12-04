@@ -172,4 +172,96 @@ class SecretPatternScannerTest {
                 .extracting(SecretPatternScanner.Match::patternName)
                 .doesNotContain("Credential-Embedded URL");
     }
+
+    // --- maskSecrets: masks recognised credentials in place, keeps the rest of the text ---
+
+    @Test
+    void mask_textWithoutCredentials_unchanged() {
+        String text = "curl -X 'GET' -H 'Accept: */*' 'https://app.example.com/version'";
+        assertThat(SecretPatternScanner.maskSecrets(text)).isEqualTo(text);
+        assertThat(SecretPatternScanner.maskSecrets(null)).isNull();
+        assertThat(SecretPatternScanner.maskSecrets("")).isEmpty();
+    }
+
+    @Test
+    void mask_authorizationHeader_bearerAndBasic_keepsScheme() {
+        assertThat(SecretPatternScanner.maskSecrets("-H 'Authorization: Bearer abc.def.ghi'"))
+                .isEqualTo("-H 'Authorization: Bearer " + "*".repeat(11) + "'");
+        assertThat(SecretPatternScanner.maskSecrets("Authorization: Basic Zm9vOmJhcg=="))
+                .isEqualTo("Authorization: Basic " + "*".repeat(12));
+        assertThat(SecretPatternScanner.maskSecrets("proxy-authorization: notarealtoken"))
+                .isEqualTo("proxy-authorization: " + "*".repeat(13));
+        // A long credential keeps the first-4/last-4 preview the file scanner uses.
+        assertThat(SecretPatternScanner.maskSecrets("Authorization: Bearer fixture0token0that0is0long0enough"))
+                .isEqualTo("Authorization: Bearer fixt\u2026ough");
+    }
+
+    @Test
+    void mask_authorizationWithoutValueOnItsLine_doesNotSwallowTheNextLine() {
+        assertThat(SecretPatternScanner.maskSecrets("Authorization: Bearer\nnext line"))
+                .isEqualTo("Authorization: ******\nnext line");
+    }
+
+    @Test
+    void mask_cookieHeader_everyValueMasked_namesKept() {
+        assertThat(SecretPatternScanner.maskSecrets("-H 'Cookie: theme=dark; session=abc123'"))
+                .isEqualTo("-H 'Cookie: theme=****; session=******'");
+    }
+
+    @Test
+    void mask_setCookieHeader_onlyTheCookieValue_attributesKept() {
+        assertThat(SecretPatternScanner.maskSecrets("Set-Cookie: sid=abc123; Path=/; HttpOnly"))
+                .isEqualTo("Set-Cookie: sid=******; Path=/; HttpOnly");
+        // ZAP's cookie alerts put just "Set-Cookie: name" in evidence: nothing to mask.
+        assertThat(SecretPatternScanner.maskSecrets("Set-Cookie: JSESSIONID")).isEqualTo("Set-Cookie: JSESSIONID");
+    }
+
+    @Test
+    void mask_apiKeyHeaderAndCredentialQueryParameters() {
+        assertThat(SecretPatternScanner.maskSecrets("-H 'X-API-Key: k-12345'")).isEqualTo("-H 'X-API-Key: *******'");
+        assertThat(SecretPatternScanner.maskSecrets("https://app.example.com/cb?state=xyz&access_token=t0k3n&x=1"))
+                .isEqualTo("https://app.example.com/cb?state=xyz&access_token=*****&x=1");
+        assertThat(SecretPatternScanner.maskSecrets("/login?user=alice&password=hunter2"))
+                .isEqualTo("/login?user=alice&password=*******");
+    }
+
+    @Test
+    void mask_privateKeyBlock_bodyMasked_headerAndFooterKept() {
+        String body = "MIIEfixturefixturefixturefixturefixture\nfixturefixturefixturefixtureAB==";
+        String masked = SecretPatternScanner.maskSecrets(
+                "key:\n-----BEGIN RSA PRIVATE KEY-----\n" + body + "\n-----END RSA PRIVATE KEY-----\ntrailer");
+        assertThat(masked)
+                .isEqualTo("key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIE\u2026AB==\n-----END RSA PRIVATE KEY-----\ntrailer");
+    }
+
+    @Test
+    void mask_privateKeyBlockCutShort_maskedToTheEnd() {
+        String masked = SecretPatternScanner.maskSecrets(
+                "-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIFfixturefixturefixturefixturefixtureXYZ");
+        assertThat(masked).isEqualTo("-----BEGIN ENCRYPTED PRIVATE KEY-----\nMIIF\u2026eXYZ");
+    }
+
+    @Test
+    void mask_scanPatterns_onlyTheSecretPart() {
+        // Same fixture shapes as the scan tests above.
+        assertThat(SecretPatternScanner.maskSecrets("DATABASE_URL=postgres://appuser:hunter2verylongpassword@db.example.com/app"))
+                .isEqualTo("DATABASE_URL=postgres://appuser:" + "*".repeat(23) + "@db.example.com/app");
+        assertThat(SecretPatternScanner.maskSecrets("token in page: ghp_abcdefghijklmnopqrstuvwxyz0123456789AB end"))
+                .isEqualTo("token in page: ghp_\u202689AB end");
+        String fakeStripeWebhookSecret = "whsec_" + "9f8a7b6c5d4e3f2a1b0c9d8e7f6a5b4c";
+        assertThat(SecretPatternScanner.maskSecrets("STRIPE_WEBHOOK_SECRET=\"" + fakeStripeWebhookSecret + "\""))
+                .isEqualTo("STRIPE_WEBHOOK_SECRET=\"whse\u20265b4c\"");
+    }
+
+    @Test
+    void mask_overlappingMatches_maskedOnce() {
+        assertThat(SecretPatternScanner.maskSecrets("Authorization: token ghp_abcdefghijklmnopqrstuvwxyz0123456789AB"))
+                .isEqualTo("Authorization: token ghp_\u202689AB");
+    }
+
+    @Test
+    void mask_doesNotChangeWhatScanReports() {
+        // The HTTP-only shapes are for evidence masking; a file with only those is not a scan hit.
+        assertThat(SecretPatternScanner.scan("Authorization: Bearer abc.def.ghi\nCookie: sid=abc123\n")).isEmpty();
+    }
 }

@@ -11,7 +11,7 @@ import java.util.Set;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
-import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
+import org.freedonia.bloodhound.worker.modules.ThirdPartyEvidence;
 import org.freedonia.bloodhound.worker.modules.common.NativeRuleDuplicates;
 
 /**
@@ -76,12 +76,16 @@ public final class NucleiFindingMapper {
         Map<String, Object> evidence = new LinkedHashMap<>();
         putIfPresent(evidence, "reference", rep.reference());
         putIfPresent(evidence, "cveId", rep.cveId());
-        // A security review found curlCommand and extractedResults copied verbatim - nuclei's
-        // exposure templates are deliberately written to pull out tokens, keys, and file
-        // snippets, and this is the one place in the pipeline that still showed them in full
-        // (nuclei itself runs with -omit-raw). See EvidenceRedaction's own doc for why a hash
-        // + length, not a partial preview, is what replaces the raw value here.
-        putIfPresent(evidence, "curlCommand", EvidenceRedaction.redact(rep.curlCommand()));
+        // curlCommand and extractedResults are shown as nuclei captured them - the extracted
+        // version, path or snippet is usually what the template exists to report. ThirdPartyEvidence
+        // cleans the text (the scanned server chose most of it), masks recognised credentials in
+        // place (an Authorization header or cookie in the curl command keeps its name, not its
+        // value) and card numbers, and caps lengths and the number of extracted results. nuclei
+        // itself runs with -omit-raw, so full requests/responses never reach this mapper.
+        putIfPresent(
+                evidence,
+                "curlCommand",
+                ThirdPartyEvidence.text(rep.curlCommand(), ThirdPartyEvidence.MAX_CURL_COMMAND_CHARS));
         // Generic, not waf-detect-specific - same "no per-template special-casing" precedent
         // as everything else here. It just happens to matter most for waf-detect, where each
         // matcher's name IS the vendor identified (e.g. "cloudflare") - see FindingRepository's
@@ -99,7 +103,11 @@ public final class NucleiFindingMapper {
         Set<String> extracted = new LinkedHashSet<>();
         group.forEach(r -> extracted.addAll(r.extractedResults()));
         if (!extracted.isEmpty()) {
-            evidence.put("extractedResults", EvidenceRedaction.redactAll(List.copyOf(extracted)));
+            List<String> shown = ThirdPartyEvidence.list(
+                    extracted, ThirdPartyEvidence.MAX_EXTRACTED_RESULTS, ThirdPartyEvidence.MAX_EXTRACTED_RESULT_CHARS);
+            if (!shown.isEmpty()) {
+                evidence.put("extractedResults", shown);
+            }
         }
 
         return new RawFinding(

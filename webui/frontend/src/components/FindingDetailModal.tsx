@@ -45,12 +45,17 @@ async function reopenFinding(id: string): Promise<void> {
  * plain text - e.g. ExposedPathDecisionLogic's "url" evidence, BucketBruteForceModule's
  * "checkUrl", NucleiFindingMapper's affectedAsset (the exact URL matched), ZapAlertMapper's
  * per-URL affectedAsset, or the "urls" list a per-host ZAP finding carries in evidence (see
- * evidenceValue below). Every such value here is a URL this
- * app's own worker constructed and requested against an already-tracked target, not arbitrary
- * attacker text, and the http(s):// prefix check rules out a javascript: URI. */
+ * evidenceValue below). Those are URLs this app's own worker requested against an
+ * already-tracked target, and the http(s):// prefix check rules out a javascript: URI. Evidence
+ * keys in THIRD_PARTY_TEXT_KEYS are never linked: they hold text the scanned server chose. */
 function isLinkableUrl(value: unknown): value is string {
   return typeof value === "string" && /^https?:\/\//.test(value);
 }
+
+/** Evidence keys whose value is text a scanned server chose, captured by ZAP or nuclei and shown
+ * as captured (ZapAlertMapper/NucleiFindingMapper): rendered as plain text, never as a link, so a
+ * hostile server cannot plant a clickable URL in an analyst's view. */
+const THIRD_PARTY_TEXT_KEYS = new Set(["evidence", "param", "other", "curlCommand", "extractedResults"]);
 
 function evidenceLink(url: string) {
   return (
@@ -61,14 +66,14 @@ function evidenceLink(url: string) {
 }
 
 /** A list of strings (a per-host ZAP finding's affected "urls", nuclei's "matcherNames") reads as one
- * item per line, URLs linked, rather than as a raw JSON array. */
-function evidenceValue(value: unknown) {
-  if (isLinkableUrl(value)) return evidenceLink(value);
+ * item per line, URLs linked unless `linkable` is false, rather than as a raw JSON array. */
+function evidenceValue(value: unknown, linkable: boolean) {
+  if (linkable && isLinkableUrl(value)) return evidenceLink(value);
   if (Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === "string")) {
     return (
       <ul>
-        {(value as string[]).map((v) => (
-          <li key={v}>{isLinkableUrl(v) ? evidenceLink(v) : v}</li>
+        {(value as string[]).map((v, i) => (
+          <li key={i}>{linkable && isLinkableUrl(v) ? evidenceLink(v) : v}</li>
         ))}
       </ul>
     );
@@ -321,8 +326,8 @@ export function FindingDetailModal({ finding, onClose }: { finding: Finding | Or
             {evidenceEntries.map(([key, value]) => (
               <div key={key} className="flex gap-2 font-mono text-xs">
                 <dt className="shrink-0 text-slate-500">{key}:</dt>
-                <dd className="break-all text-slate-300">
-                  {evidenceValue(value)}
+                <dd className="whitespace-pre-wrap break-all text-slate-300">
+                  {evidenceValue(value, !THIRD_PARTY_TEXT_KEYS.has(key))}
                 </dd>
               </div>
             ))}

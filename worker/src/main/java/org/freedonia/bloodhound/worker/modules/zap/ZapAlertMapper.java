@@ -12,7 +12,7 @@ import java.util.Set;
 import org.freedonia.bloodhound.common.findings.Category;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
-import org.freedonia.bloodhound.worker.modules.EvidenceRedaction;
+import org.freedonia.bloodhound.worker.modules.ThirdPartyEvidence;
 import org.freedonia.bloodhound.worker.modules.common.NativeRuleDuplicates;
 
 /**
@@ -38,6 +38,14 @@ public final class ZapAlertMapper {
 
     /** How many affected URLs a per-host finding lists; {@code urlCount} carries the full number. */
     static final int MAX_URLS_IN_EVIDENCE = 10;
+
+    /**
+     * ZAP passive rules whose evidence is personal data: 10062 "PII Disclosure" (a card number in
+     * a response), 10024 "Information Disclosure - Sensitive Information in URL" and 10025 "...
+     * in HTTP Referrer Header" (the value of a parameter named like a credential or holding an
+     * email address, card number or SSN). Their evidence is never stored; see {@link #toFinding}.
+     */
+    static final Set<String> PERSONAL_DATA_PLUGIN_IDS = Set.of("10024", "10025", "10062");
 
     private ZapAlertMapper() {}
 
@@ -160,15 +168,19 @@ public final class ZapAlertMapper {
         Map<String, Object> evidence = new LinkedHashMap<>();
         putIfPresent(evidence, "solution", rep.solution());
         putIfPresent(evidence, "reference", rep.reference());
-        // A security review found param/evidence copied verbatim - ZAP's own "evidence" field is
-        // deliberately the exact matched substring from the request/response (a token, cookie
-        // value, injected payload echoed back, etc.), and "param" is often the request parameter
-        // name+value pair that triggered the alert. See EvidenceRedaction's own doc for why a
-        // hash + length, not a partial preview, replaces the raw value here. (A PER_COOKIE asset
-        // does carry the cookie name in clear, as the native cookie rules' assets do: ZAP puts
-        // only the name in param for those plugins.)
-        putIfPresent(evidence, "param", EvidenceRedaction.redact(rep.param()));
-        putIfPresent(evidence, "evidence", EvidenceRedaction.redact(rep.evidence()));
+        // param and evidence are shown as ZAP captured them - evidence is the matched substring
+        // (the Server header value for 10036, the reflected payload for an XSS), which is the
+        // finding. ThirdPartyEvidence cleans the text (the scanned server chose it), masks
+        // recognised credentials and card numbers in place, and caps the length. For ZAP's PII
+        // alerts the evidence is the personal data itself, so it is replaced outright; param
+        // stays, since for those alerts it names the parameter ("email", "password"), not a value.
+        putIfPresent(evidence, "param", ThirdPartyEvidence.text(rep.param(), ThirdPartyEvidence.MAX_PARAM_CHARS));
+        putIfPresent(
+                evidence,
+                "evidence",
+                PERSONAL_DATA_PLUGIN_IDS.contains(rep.pluginId())
+                        ? ThirdPartyEvidence.personalData(rep.evidence())
+                        : ThirdPartyEvidence.text(rep.evidence(), ThirdPartyEvidence.MAX_EVIDENCE_CHARS));
         putIfPresent(evidence, "confidence", rep.confidence());
         Severity zapSeverity = severityFor(rep.risk());
         if (zapSeverity != severity) {
