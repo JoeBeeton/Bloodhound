@@ -1,12 +1,24 @@
 package org.freedonia.bloodhound.worker.modules.portscan;
 
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.SortedSet;
+import java.util.TreeSet;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import org.freedonia.bloodhound.common.net.SafeHttpGet;
+import java.util.function.Function;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
+import org.freedonia.bloodhound.worker.modules.SensitiveEnvironment;
 
 /**
  * Wraps the {@code naabu} binary (MIT-licensed, ProjectDiscovery - installed
@@ -19,22 +31,50 @@ import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
  * process-handling pattern as every other subprocess wrapper in this module
  * (concurrent stderr drain to avoid pipe-buffer deadlock, hard wall-clock
  * timeout with forced destruction).
+ *
+ * <p><b>Why every deep scan reported zero open ports.</b> ProcessBuilder gives the child an open
+ * pipe as stdin that this class never wrote to or closed. naabu, like subfinder (see
+ * ExternalCliSubdomainSource, which hit and fixed the same thing), treats a piped stdin as a
+ * target list and waits for it - here forever, until its own {@code -input-read-timeout}
+ * (default 3m) fired: {@code [FTL] Could not run enumeration: Timeout}, exit 1, nothing on
+ * stdout, after exactly 180s per address family. This class discarded stderr and never looked at
+ * the exit code, so that fatal error was returned as "no open ports". Now: {@code -no-stdin}
+ * plus an immediately closed stdin, and any run that does not end with exit 0 and no fatal
+ * message is a {@link ScanModuleException}, never an empty result.
+ *
+ * <p>Flags chosen for how the worker actually runs (no capabilities, inside the VPN
+ * namespace): {@code -scan-type c} - a TCP connect scan, the only kind possible without
+ * CAP_NET_RAW (naabu would fall back to it anyway; stated so the behaviour does not depend on
+ * that fallback). {@code -Pn} - no host-discovery phase, which without raw sockets could only
+ * guess and would risk skipping a live host that ignores probes; the address is already known to
+ * resolve. {@code -duc} - no update check call to ProjectDiscovery from inside a scan.
  */
 public class NaabuFetcher {
 
-    private static final long HARD_TIMEOUT_SECONDS = 300; // 5 minutes - full 1-65535 range
+    /**
+     * Per address family. A full 1-65535 connect scan of a real host through the VPN took 169s
+     * at these settings (measured in a production worker), so this leaves headroom while staying
+     * far below the PORT_SCAN_DEEP job deadline (45m) even for two families.
+     */
+    private static final long HARD_TIMEOUT_SECONDS = 300;
+
+    /** After stdout closes, how long the process gets to exit before it counts as a failure. */
+    private static final long EXIT_WAIT_SECONDS = 10;
 
     /**
-     * A security review found this had the same two bugs already fixed in Zgrab2Fetcher/
-     * NucleiFetcher this session: readAll() had no size cap at all, AND it ran BEFORE
-     * process.waitFor(HARD_TIMEOUT_SECONDS) - a naabu child process hung without closing stdout
-     * blocked this forever, and the "hard timeout" never got a chance to run. Same watchdog fix:
-     * a shared daemon ScheduledExecutorService force-destroys the process after the deadline,
-     * which (unlike Thread.interrupt()) reliably unblocks a thread stuck reading its stdout pipe.
-     * A full 1-65535 port sweep's JSON-lines output (one line per open port) is naturally larger
-     * than a single-probe tool's - generous relative to that.
+     * Total stdout read before the run is abandoned as a failure. Lines are parsed as they arrive
+     * and not kept, so this bounds time spent, not memory. A host answering on every port gives
+     * 65535 lines of ~110 bytes per pass, twice with {@code -retries 1}: ~15MB.
      */
-    private static final int MAX_OUTPUT_BYTES = 5_000_000;
+    private static final long MAX_OUTPUT_BYTES = 32_000_000L;
+
+    /** A result line is ~110 bytes; anything far longer is not one and is skipped unparsed. */
+    private static final int MAX_LINE_BYTES = 4096;
+
+    private static final int STDERR_TAIL_BYTES = 4096;
+
+    /** How much of the stderr tail goes into the exception message (and so error_detail). */
+    private static final int STDERR_IN_MESSAGE_CHARS = 1000;
 
     private static final ScheduledExecutorService WATCHDOG = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "naabu-watchdog");
@@ -42,20 +82,91 @@ public class NaabuFetcher {
         return thread;
     });
 
-    public String fetchJsonLines(String ip) throws ScanModuleException {
-        ProcessBuilder pb = new ProcessBuilder(
-                "naabu", "-host", ip, "-p", "1-65535", "-json", "-silent",
-                "-timeout", "1500", "-retries", "1", "-rate", "2000");
+    private final Function<String, List<String>> commandFor;
+    private final long hardTimeoutSeconds;
+
+    public NaabuFetcher() {
+        this(NaabuFetcher::command, HARD_TIMEOUT_SECONDS);
+    }
+
+    /** For tests: a stand-in command (a real {@code sh} process) and a short timeout. */
+    NaabuFetcher(Function<String, List<String>> commandFor, long hardTimeoutSeconds) {
+        this.commandFor = commandFor;
+        this.hardTimeoutSeconds = hardTimeoutSeconds;
+    }
+
+    /**
+     * naabu's argv for one address - pure, so the flags are pinned by a unit test. {@code ip}
+     * must already be a validated IP literal (see {@link #requireIpLiteral}); it is one argv
+     * element, never passed through a shell.
+     */
+    static List<String> command(String ip) {
+        return List.of(
+                "naabu",
+                "-host", ip,
+                "-p", "1-65535",
+                "-scan-type", "c",
+                "-Pn",
+                "-json",
+                "-silent",
+                "-no-color",
+                "-duc",
+                "-no-stdin",
+                "-timeout", "1500",
+                "-retries", "1",
+                "-rate", "2000");
+    }
+
+    /**
+     * The address in the textual form naabu gets, after checking it really is a plain IPv4/IPv6
+     * literal: it comes from DualStackResolver, but this is the boundary where it becomes a
+     * command-line argument, so a value that could be read as an option (leading '-'), a hostname
+     * (naabu would resolve it itself, past the SSRF check) or a scoped address is refused here.
+     */
+    static String requireIpLiteral(InetAddress address) throws ScanModuleException {
+        if (!(address instanceof Inet4Address) && !(address instanceof Inet6Address)) {
+            throw new ScanModuleException("refusing to run naabu: not an IP address: " + address);
+        }
+        String ip = address.getHostAddress();
+        if (!ip.matches("[0-9A-Fa-f:.]{2,45}")) {
+            throw new ScanModuleException("refusing to pass an unexpected address form to naabu: " + ip);
+        }
+        try {
+            if (!InetAddress.ofLiteral(ip).equals(address)) {
+                throw new ScanModuleException("refusing to run naabu: address did not round-trip: " + ip);
+            }
+        } catch (IllegalArgumentException e) {
+            throw new ScanModuleException("refusing to pass a non-literal address to naabu: " + ip, e);
+        }
+        return ip;
+    }
+
+    /**
+     * The sorted, deduplicated open TCP ports naabu found on {@code address}. An empty list means
+     * naabu completed a full scan and found nothing open; every other outcome (start failure,
+     * timeout, non-zero exit, fatal message, runaway output) throws.
+     */
+    public List<Integer> scanOpenPorts(InetAddress address) throws ScanModuleException {
+        String ip = requireIpLiteral(address);
+        ProcessBuilder pb = new ProcessBuilder(commandFor.apply(ip));
+        // naabu needs none of the worker's secrets (WORKER_API_KEY etc.), same as nuclei.
+        SensitiveEnvironment.scrub(pb.environment());
         Process process = null;
         try {
             final Process started = pb.start();
             process = started;
+            // EOF on stdin straight away - see the class doc. -no-stdin alone fixes naabu; this
+            // keeps any future command from waiting on input that will never come.
+            started.getOutputStream().close();
+
+            StderrTail stderrTail = new StderrTail(STDERR_TAIL_BYTES);
             Thread stderrDrain = new Thread(() -> {
                 try {
-                    started.getErrorStream().transferTo(java.io.OutputStream.nullOutputStream());
-                } catch (java.io.IOException ignored) {
+                    stderrTail.drain(started.getErrorStream());
+                } catch (IOException ignored) {
+                    // stream closed by destroyForcibly - whatever was captured is kept
                 }
-            });
+            }, "naabu-stderr");
             stderrDrain.setDaemon(true);
             stderrDrain.start();
 
@@ -65,23 +176,46 @@ public class NaabuFetcher {
                         timedOut.set(true);
                         started.destroyForcibly();
                     },
-                    HARD_TIMEOUT_SECONDS,
+                    hardTimeoutSeconds,
                     TimeUnit.SECONDS);
-            String output;
+            StdoutResult stdout;
             try {
-                output = SafeHttpGet.readCappedUtf8(process.getInputStream(), MAX_OUTPUT_BYTES);
+                stdout = readPorts(started.getInputStream(), address);
             } finally {
                 deadline.cancel(false);
             }
-            // Reap only - by this point the process has either finished naturally or been
-            // force-destroyed by the watchdog above, so this should return near-instantly.
-            process.waitFor(2, TimeUnit.SECONDS);
-            if (timedOut.get()) {
-                throw new ScanModuleException(
-                        "naabu scan of " + ip + " exceeded the hard " + HARD_TIMEOUT_SECONDS + "s timeout");
+            boolean exited = started.waitFor(EXIT_WAIT_SECONDS, TimeUnit.SECONDS);
+            if (!exited) {
+                started.destroyForcibly();
             }
-            return output;
-        } catch (java.io.IOException e) {
+            stderrDrain.join(2000);
+            String stderr = abbreviate(stderrTail.text());
+
+            if (timedOut.get()) {
+                throw new ScanModuleException("naabu scan of " + ip + " exceeded the hard " + hardTimeoutSeconds
+                        + "s timeout and was killed - port surface not evaluated" + stderrSuffix(stderr));
+            }
+            if (stdout.overflowed()) {
+                throw new ScanModuleException("naabu output for " + ip + " exceeded " + MAX_OUTPUT_BYTES
+                        + " bytes - scan abandoned, port surface not evaluated");
+            }
+            if (!exited) {
+                throw new ScanModuleException("naabu closed its output for " + ip + " but did not exit within "
+                        + EXIT_WAIT_SECONDS + "s - port surface not evaluated" + stderrSuffix(stderr));
+            }
+            int exitCode = started.exitValue();
+            // A non-zero exit fails the job even when some ports were printed: a partial list
+            // would let central-server resolve real open-port findings the scan never reached.
+            if (exitCode != 0) {
+                throw new ScanModuleException("naabu exited " + exitCode + " for " + ip
+                        + " - port surface not evaluated" + stderrSuffix(stderr));
+            }
+            if (stderr.contains("[FTL]")) {
+                throw new ScanModuleException(
+                        "naabu reported a fatal error for " + ip + " - port surface not evaluated" + stderrSuffix(stderr));
+            }
+            return stdout.ports();
+        } catch (IOException e) {
             throw new ScanModuleException("failed to invoke naabu for " + ip, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -91,5 +225,61 @@ public class NaabuFetcher {
                 process.destroyForcibly();
             }
         }
+    }
+
+    record StdoutResult(List<Integer> ports, boolean overflowed) {}
+
+    /**
+     * Streams stdout line by line into a port set: memory stays bounded by the 65535 possible
+     * ports plus one {@link #MAX_LINE_BYTES} line, however much naabu writes. Stops (and reports
+     * overflow) after {@link #MAX_OUTPUT_BYTES}.
+     */
+    static StdoutResult readPorts(InputStream stdout, InetAddress expected) throws IOException {
+        SortedSet<Integer> ports = new TreeSet<>();
+        ByteArrayOutputStream line = new ByteArrayOutputStream(256);
+        boolean lineTooLong = false;
+        long total = 0;
+        byte[] buf = new byte[8192];
+        try (InputStream in = stdout) {
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > MAX_OUTPUT_BYTES) {
+                    return new StdoutResult(List.copyOf(ports), true);
+                }
+                for (int i = 0; i < n; i++) {
+                    byte b = buf[i];
+                    if (b == '\n') {
+                        if (!lineTooLong) {
+                            NaabuJsonParser.parseLine(line.toString(StandardCharsets.UTF_8), expected)
+                                    .ifPresent(ports::add);
+                        }
+                        line.reset();
+                        lineTooLong = false;
+                    } else if (!lineTooLong) {
+                        if (line.size() >= MAX_LINE_BYTES) {
+                            lineTooLong = true;
+                            line.reset();
+                        } else {
+                            line.write(b);
+                        }
+                    }
+                }
+            }
+        }
+        if (!lineTooLong && line.size() > 0) {
+            NaabuJsonParser.parseLine(line.toString(StandardCharsets.UTF_8), expected).ifPresent(ports::add);
+        }
+        return new StdoutResult(new ArrayList<>(ports), false);
+    }
+
+    private static String abbreviate(String stderr) {
+        return stderr.length() <= STDERR_IN_MESSAGE_CHARS
+                ? stderr
+                : "..." + stderr.substring(stderr.length() - STDERR_IN_MESSAGE_CHARS);
+    }
+
+    private static String stderrSuffix(String stderr) {
+        return stderr.isEmpty() ? " (no stderr output)" : "; stderr: " + stderr;
     }
 }

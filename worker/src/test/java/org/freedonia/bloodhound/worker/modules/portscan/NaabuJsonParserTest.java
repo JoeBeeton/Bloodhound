@@ -2,6 +2,7 @@ package org.freedonia.bloodhound.worker.modules.portscan;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import java.net.InetAddress;
 import java.util.List;
 import org.junit.jupiter.api.Test;
 
@@ -59,5 +60,35 @@ class NaabuJsonParserTest {
                 """;
 
         assertThat(NaabuJsonParser.parseOpenPorts(output)).containsExactly(22, 443, 9092);
+    }
+
+    @Test
+    void rejectsPortsThatAreNotIntegersInRange() {
+        String output = """
+                {"ip":"1.2.3.4","port":0}
+                {"ip":"1.2.3.4","port":65536}
+                {"ip":"1.2.3.4","port":-1}
+                {"ip":"1.2.3.4","port":"22"}
+                {"ip":"1.2.3.4","port":22.5}
+                {"ip":"1.2.3.4","port":{"n":22}}
+                ["port",22]
+                {"ip":"1.2.3.4","port":65535}
+                """;
+
+        assertThat(NaabuJsonParser.parseOpenPorts(output)).containsExactly(65535);
+    }
+
+    @Test
+    void withAnExpectedAddressOnlyThatAddressCounts() {
+        String output = """
+                {"ip":"2001:db8::1","port":22}
+                {"ip":"2001:0db8:0:0:0:0:0:2","port":23}
+                {"ip":"2001:0db8:0000:0000:0000:0000:0000:0001","port":80}
+                {"port":81}
+                {"ip":"example.com","port":82}
+                """;
+
+        assertThat(NaabuJsonParser.parseOpenPorts(output, InetAddress.ofLiteral("2001:db8::1")))
+                .containsExactly(22, 80);
     }
 }

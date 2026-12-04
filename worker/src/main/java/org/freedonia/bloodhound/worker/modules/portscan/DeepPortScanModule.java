@@ -1,6 +1,9 @@
 package org.freedonia.bloodhound.worker.modules.portscan;
 
+import java.io.IOException;
+import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -68,8 +71,28 @@ public class DeepPortScanModule implements ScanModule {
     private static final int FTP_PORT = 21;
     private static final int SSH_PORT = 22;
 
-    private final NaabuFetcher naabuFetcher = new NaabuFetcher();
+    /**
+     * Service identification runs one zgrab2/probe task per open port, up to
+     * PER_PORT_TIMEOUT_SECONDS each on IDENTIFY_POOL_SIZE threads. A host that accepts a TCP
+     * connection on every port (some firewalls and tarpits do) would otherwise queue 65535 of
+     * them and run into the job deadline; past this many ports the rest are reported open
+     * without identification (counted in the job metadata). Worst case: 256 / 8 * 20s, about 11
+     * minutes per family.
+     */
+    static final int MAX_PORTS_TO_IDENTIFY = 256;
+
+    private final NaabuFetcher naabuFetcher;
+    private final RouteChecker routeChecker;
     private final Zgrab2Fetcher zgrab2Fetcher = new Zgrab2Fetcher();
+
+    public DeepPortScanModule() {
+        this(new NaabuFetcher(), DeepPortScanModule::hasRouteTo);
+    }
+
+    DeepPortScanModule(NaabuFetcher naabuFetcher, RouteChecker routeChecker) {
+        this.naabuFetcher = naabuFetcher;
+        this.routeChecker = routeChecker;
+    }
 
     @Override
     public String moduleType() {
@@ -84,9 +107,25 @@ public class DeepPortScanModule implements ScanModule {
     @Override
     public ModuleResult execute(ScanContext context) throws ScanModuleException {
         String host = PayloadSubdomains.singleHost(context);
-        List<RawFinding> findings = scanOneHost(host);
-        return new ModuleResult(findings, Map.of("host", host, "findingCount", findings.size()));
+        HostScan scan = scanOneHost(host);
+        Map<String, Object> metadata = new LinkedHashMap<>();
+        metadata.put("host", host);
+        metadata.put("findingCount", scan.findings().size());
+        metadata.put("addressFamiliesScanned", scan.familiesScanned());
+        if (!scan.familiesWithoutRoute().isEmpty()) {
+            metadata.put("addressFamiliesWithoutRoute", scan.familiesWithoutRoute());
+        }
+        if (scan.portsNotIdentified() > 0) {
+            metadata.put("portsNotIdentified", scan.portsNotIdentified());
+        }
+        return new ModuleResult(scan.findings(), metadata);
     }
+
+    record HostScan(
+            List<RawFinding> findings,
+            List<String> familiesScanned,
+            List<String> familiesWithoutRoute,
+            int portsNotIdentified) {}
 
     /**
      * Runs the full naabu-discovery + zgrab2-identification pipeline once
@@ -95,17 +134,65 @@ public class DeepPortScanModule implements ScanModule {
      * different port surface over IPv6 was previously never scanned at all.
      * Results are merged before deciding; {@link DeepPortScanDecisionLogic}
      * unions address-family evidence for any port found open on both.
+     *
+     * <p>A family this worker has no route for is skipped and named in the job metadata rather
+     * than scanned: the production VPN namespace has no IPv6 route at all, and naabu reports an
+     * unroutable address as a clean scan with nothing open (exit 0, no stderr - checked in a
+     * production worker), which is the same false "zero open ports" this module must not
+     * produce. If no family is routable the job fails, so open findings are left as they are.
+     * A naabu failure on any family fails the whole job for the same reason: a one-family result
+     * would let central-server resolve findings for ports only the failed family would have seen.
      */
-    private List<RawFinding> scanOneHost(String hostname) throws ScanModuleException {
+    private HostScan scanOneHost(String hostname) throws ScanModuleException {
         List<PortDetail> allDetails = new ArrayList<>();
+        List<String> scanned = new ArrayList<>();
+        List<String> withoutRoute = new ArrayList<>();
+        int notIdentified = 0;
         for (Map.Entry<String, InetAddress> entry : DualStackResolver.resolveOnePerFamily(hostname).entrySet()) {
             String family = entry.getKey();
             InetAddress address = entry.getValue();
+            if (!routeChecker.hasRoute(address)) {
+                log.warn("no {} route from this worker - {} not port-scanned over {}", family, hostname, family);
+                withoutRoute.add(family);
+                continue;
+            }
             String ip = address.getHostAddress();
-            List<Integer> openPorts = NaabuJsonParser.parseOpenPorts(naabuFetcher.fetchJsonLines(ip));
-            allDetails.addAll(identifyServices(ip, address, family, openPorts));
+            List<Integer> openPorts = naabuFetcher.scanOpenPorts(address);
+            log.info("naabu found {} open TCP port(s) on {} ({})", openPorts.size(), hostname, family);
+            List<Integer> toIdentify = openPorts.size() > MAX_PORTS_TO_IDENTIFY
+                    ? openPorts.subList(0, MAX_PORTS_TO_IDENTIFY)
+                    : openPorts;
+            allDetails.addAll(identifyServices(ip, address, family, toIdentify));
+            for (int port : openPorts.subList(toIdentify.size(), openPorts.size())) {
+                allDetails.add(new PortDetail(port, null, null, null, Map.of(), family));
+                notIdentified++;
+            }
+            scanned.add(family);
         }
-        return DeepPortScanDecisionLogic.decide(hostname, allDetails);
+        if (scanned.isEmpty()) {
+            throw new ScanModuleException("no route from this worker to any address of " + hostname + " (families: "
+                    + String.join(", ", withoutRoute) + ") - port surface not evaluated");
+        }
+        return new HostScan(DeepPortScanDecisionLogic.decide(hostname, allDetails), scanned, withoutRoute, notIdentified);
+    }
+
+    /** Whether the kernel has a route to an address - see {@link #hasRouteTo}. */
+    interface RouteChecker {
+        boolean hasRoute(InetAddress address);
+    }
+
+    /**
+     * Connecting a UDP socket sends nothing; it only makes the kernel pick a route, failing with
+     * "Network is unreachable" (or "Unsupported address type" with IPv6 disabled) when there is
+     * none. Not a reachability test of the host - just "could a connect scan leave this box".
+     */
+    static boolean hasRouteTo(InetAddress address) {
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.connect(new InetSocketAddress(address, 9));
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
     }
 
     private List<PortDetail> identifyServices(String ip, InetAddress address, String family, List<Integer> openPorts) {
