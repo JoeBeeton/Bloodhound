@@ -7,6 +7,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Properties;
 import java.util.concurrent.TimeUnit;
+import org.freedonia.bloodhound.common.findings.RawFinding;
+import org.freedonia.bloodhound.common.findings.Severity;
 import org.freedonia.bloodhound.common.scanmodule.ModuleResult;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
 import org.freedonia.bloodhound.worker.modules.tls.TlsAnalysisModule;
@@ -39,7 +41,9 @@ class TlsRulesIT {
                 "TLS_NO_FORWARD_SECRECY",
                 "TLS_WEAK_CIPHER_SUITE",
                 // No TLS 1.3 on the fixture: TLS_1_3_NOT_SUPPORTED covers it, the PQ rule must not fire.
-                "TLS_NO_POST_QUANTUM_KEY_EXCHANGE");
+                "TLS_NO_POST_QUANTUM_KEY_EXCHANGE",
+                // RSA leaf, RSA CA.
+                "TLS_CERT_CHAIN_ECDSA_P256_CA");
         assertLegacy(result);
     }
 
@@ -107,6 +111,33 @@ class TlsRulesIT {
         } else {
             ScanSupport.assertAbsent(result, "TLS_CERT_KEY_TOO_SHORT");
         }
+    }
+
+    @Test
+    void p256RootResolvedFromTheTrustStore_firesHighBeforeChromesDeadline() throws Exception {
+        ModuleResult result = ScanSupport.run(new TlsAnalysisModule(), FixtureHosts.TLS_P256_CA);
+        ScanSupport.assertRules(result, "TLS_CERT_CHAIN_ECDSA_P256_CA");
+        ScanSupport.assertAsset(result, "TLS_CERT_CHAIN_ECDSA_P256_CA", FixtureHosts.TLS_P256_CA);
+        // The root is in the fixture trust store, so the chain is trusted - only the CA key is the problem.
+        ScanSupport.assertAbsent(result, "TLS_CERT_SELF_SIGNED_OR_UNTRUSTED_CHAIN", "TLS_CERT_HOSTNAME_MISMATCH");
+        RawFinding finding = result.findings().stream()
+                .filter(f -> f.ruleId().equals("TLS_CERT_CHAIN_ECDSA_P256_CA"))
+                .findFirst()
+                .orElseThrow();
+        assertThat(finding.severity()).isEqualTo(
+                java.time.Instant.now().isBefore(java.time.Instant.parse("2027-03-15T00:00:00Z"))
+                        ? Severity.HIGH
+                        : Severity.CRITICAL);
+        assertThat(finding.evidence())
+                .containsEntry("pathToTrustedRootBuilt", true)
+                .containsEntry("chromeDistrustDate", "2027-03-15");
+        java.util.List<?> cas = (java.util.List<?>) finding.evidence().get("caCertificates");
+        assertThat(cas).hasSize(1);
+        java.util.Map<?, ?> ca = (java.util.Map<?, ?>) cas.get(0);
+        assertThat(ca.get("role")).isEqualTo("root");
+        assertThat(ca.get("commonName")).isEqualTo("BloodhoundRuleFixtureP256Root");
+        assertThat(result.rawMetadata()).doesNotContainKey(
+                org.freedonia.bloodhound.common.scanmodule.UnevaluatedRules.BY_HOST_METADATA_KEY);
     }
 
     private static void assertLegacy(ModuleResult result) {

@@ -13,6 +13,7 @@ docs-redirect.bh.test
 tech-redirect.bh.test
 tls-bad.bh.test
 tls-soon.bh.test
+tls-p256ca.bh.test
 tls-hsts-none.bh.test
 tls-hsts-short.bh.test
 tls-hsts-preload.bh.test

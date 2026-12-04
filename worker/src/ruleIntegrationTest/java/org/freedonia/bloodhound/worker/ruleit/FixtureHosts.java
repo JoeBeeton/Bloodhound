@@ -24,6 +24,8 @@ public final class FixtureHosts {
     public static final String TECH_REDIRECT = "tech-redirect.bh.test";
     public static final String TLS_BAD = "tls-bad.bh.test";
     public static final String TLS_SOON = "tls-soon.bh.test";
+    /** Leaf issued straight from an ECDSA P-256 root that is in the fixture trust store but never served. */
+    public static final String TLS_P256_CA = "tls-p256ca.bh.test";
     public static final String TLS_HSTS_NONE = "tls-hsts-none.bh.test";
     public static final String TLS_HSTS_SHORT = "tls-hsts-short.bh.test";
     public static final String TLS_HSTS_PRELOAD = "tls-hsts-preload.bh.test";
@@ -55,13 +57,14 @@ public final class FixtureHosts {
             TECH_REDIRECT,
             TLS_BAD,
             TLS_SOON,
+            TLS_P256_CA,
             TLS_HSTS_NONE,
             TLS_HSTS_SHORT,
             TLS_HSTS_PRELOAD,
             PORTS_ONE,
             PORTS_MANY);
 
-    /** Every host HttpClient will open over HTTPS except the two that carry their own certificates. */
+    /** Every host HttpClient will open over HTTPS except the three that carry their own certificates. */
     public static final List<String> GOOD_CERT_NAMES = List.of(
             HEADERS_MISSING,
             HEADERS_CSP,

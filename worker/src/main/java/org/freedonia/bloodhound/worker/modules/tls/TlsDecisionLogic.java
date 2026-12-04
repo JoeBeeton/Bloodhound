@@ -1,15 +1,21 @@
 package org.freedonia.bloodhound.worker.modules.tls;
 
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.freedonia.bloodhound.common.findings.Category;
+import org.freedonia.bloodhound.common.findings.EcdsaP256CaDistrust;
 import org.freedonia.bloodhound.common.findings.RawFinding;
 import org.freedonia.bloodhound.common.findings.Severity;
 
@@ -51,6 +57,16 @@ public final class TlsDecisionLogic {
             "identrust");
 
     static final String NO_POST_QUANTUM_RULE = "TLS_NO_POST_QUANTUM_KEY_EXCHANGE";
+    static final String ECDSA_P256_CA_RULE = EcdsaP256CaDistrust.RULE_ID;
+
+    /** Most matching CA certificates listed in one TLS_CERT_CHAIN_ECDSA_P256_CA finding's evidence. */
+    static final int MAX_P256_CA_EVIDENCE_ENTRIES = 10;
+
+    private static final LocalDate CHROME_P256_DISTRUST_DATE =
+            LocalDate.ofInstant(EcdsaP256CaDistrust.CHROME_DISTRUST_FROM, ZoneOffset.UTC);
+    /** "15 March 2027". */
+    private static final String CHROME_P256_DISTRUST_DATE_TEXT =
+            CHROME_P256_DISTRUST_DATE.format(DateTimeFormatter.ofPattern("d MMMM uuuu", Locale.ENGLISH));
 
     private TlsDecisionLogic() {}
 
@@ -66,7 +82,7 @@ public final class TlsDecisionLogic {
 
     public static Evaluation evaluate(String hostname, TlsFetchResult r, Instant now) {
         List<RawFinding> findings = new ArrayList<>();
-        Set<String> unevaluated = Set.of();
+        Set<String> unevaluated = new TreeSet<>();
 
         if (r.certNotAfter() != null) {
             if (r.certNotAfter().isBefore(now)) {
@@ -138,7 +154,7 @@ public final class TlsDecisionLogic {
                                 "groupsOffered", PostQuantumKeyExchangeProbe.OFFERED_GROUP_NAMES,
                                 "alertReceived", pq.alert() == null ? "unknown" : pq.alert())));
             } else if (pq == null || pq.status() != PostQuantumKeyExchangeProbe.Status.SUPPORTED) {
-                unevaluated = Set.of(NO_POST_QUANTUM_RULE);
+                unevaluated.add(NO_POST_QUANTUM_RULE);
             }
         }
 
@@ -213,7 +229,84 @@ public final class TlsDecisionLogic {
                     Map.of("publicKeyAlgorithm", r.certPublicKeyAlgorithm(), "publicKeyBits", r.certPublicKeyBits())));
         }
 
-        return new Evaluation(findings, unevaluated);
+        // No captured chain (the weak-suite-only path) or a chain that could not be inspected:
+        // not evaluated, so an open finding is kept rather than resolved. The catch is belt and
+        // braces - the chain is server-chosen, and no part of it may fail the host's other rules.
+        if (r.caCertificateKeys() == null) {
+            unevaluated.add(ECDSA_P256_CA_RULE);
+        } else {
+            try {
+                RawFinding p256 = ecdsaP256CaFinding(hostname, r.caCertificateKeys(), now);
+                if (p256 != null) {
+                    findings.add(p256);
+                }
+            } catch (RuntimeException e) {
+                unevaluated.add(ECDSA_P256_CA_RULE);
+            }
+        }
+
+        return new Evaluation(findings, Set.copyOf(unevaluated));
+    }
+
+    /**
+     * TLS_CERT_CHAIN_ECDSA_P256_CA: per the Chrome Security Team's announcement of 3 December
+     * 2026, Chrome stops trusting CA certificates whose own key is ECDSA P-256 from
+     * {@link EcdsaP256CaDistrust#CHROME_DISTRUST_FROM}. Any such CA in the path (served
+     * intermediates and roots, plus the unserved root the path was built to) fires it; the leaf's
+     * own key never does. HIGH before the deadline, CRITICAL from it. Null when no CA matches.
+     */
+    static RawFinding ecdsaP256CaFinding(String hostname, CaKeyInspector.Result keys, Instant now) {
+        List<CaKeyInspector.CaCertificate> matches = keys.caCertificates().stream()
+                .filter(CaKeyInspector.CaCertificate::ecdsaP256)
+                .toList();
+        if (matches.isEmpty()) {
+            return null;
+        }
+        boolean distrusted = EcdsaP256CaDistrust.distrustedAt(now);
+        List<Map<String, Object>> listed = matches.stream()
+                .limit(MAX_P256_CA_EVIDENCE_ENTRIES)
+                .map(ca -> Map.<String, Object>of(
+                        "role", ca.role().label(),
+                        "commonName", ca.commonName(),
+                        "sha256Fingerprint", ca.sha256Fingerprint()))
+                .toList();
+        Map<String, Object> evidence = new LinkedHashMap<>();
+        evidence.put("chromeDistrustDate", CHROME_P256_DISTRUST_DATE.toString());
+        evidence.put("caCertificates", listed);
+        evidence.put("pathToTrustedRootBuilt", keys.pathToTrustedRootBuilt());
+
+        CaKeyInspector.CaCertificate first = matches.get(0);
+        String which = first.role().label() + " CA \"" + first.commonName() + "\""
+                + (matches.size() > 1 ? " and " + (matches.size() - 1) + " more" : "");
+        String title;
+        String description;
+        if (distrusted) {
+            title = "Certificate chain is no longer trusted by Chrome (ECDSA P-256 CA key)";
+            description = "This host's certificate chains through a certificate authority whose own key is ECDSA "
+                    + "P-256 (" + which + "), so it is no longer trusted by Chrome: following the Chrome Security "
+                    + "Team's announcement of 3 December 2026, Chrome has stopped trusting P-256 CA keys since "
+                    + CHROME_P256_DISTRUST_DATE_TEXT + ". Chrome users see a full-page security warning instead "
+                    + "of this site until it serves a certificate from a CA without a P-256 key. The site's own "
+                    + "(leaf) key is not the problem; the CA certificates in its chain are.";
+        } else {
+            title = "Certificate chain will stop being trusted by Chrome on " + CHROME_P256_DISTRUST_DATE_TEXT
+                    + " (ECDSA P-256 CA key)";
+            description = "This host's certificate chains through a certificate authority whose own key is ECDSA "
+                    + "P-256 (" + which + "), so it will stop being trusted by Chrome on "
+                    + CHROME_P256_DISTRUST_DATE_TEXT + ": following the Chrome Security Team's announcement of 3 "
+                    + "December 2026, Chrome stops trusting P-256 CA keys from that date. From then on Chrome users "
+                    + "will see a full-page security warning instead of this site until it serves a certificate "
+                    + "from a CA without a P-256 key. The site's own (leaf) key is not the problem; the CA "
+                    + "certificates in its chain are.";
+        }
+        return new RawFinding(
+                ECDSA_P256_CA_RULE,
+                distrusted ? Severity.CRITICAL : Severity.HIGH,
+                Category.TLS,
+                title,
+                description,
+                hostname,
+                evidence);
     }
 
     static boolean isWeakSignatureAlgorithm(String sigAlgName) {
