@@ -30,12 +30,24 @@ import org.freedonia.bloodhound.common.net.SafeAddressValidator;
  * that shares no group with the client must abort with handshake_failure or insufficient_security
  * (RFC 8446 4.1.1). Anything else is UNKNOWN and must not be read as either answer.
  *
- * <p>A server or WAF may also send handshake_failure because it dislikes this unusual ClientHello
- * rather than because it lacks the groups. So an alert to the hybrid offer is only reported as
- * NOT_SUPPORTED after a control: the identical ClientHello offering only classical groups (x25519,
- * secp256r1) must get a HelloRetryRequest selecting one of them. Any other control outcome makes
- * the result UNKNOWN. A name that cannot be sent as SNI is not probed at all (UNKNOWN): the answer
- * would describe the server's default virtual host, not this host.
+ * <p>Many servers refuse the hybrid offer less politely: they send some other fatal alert (e.g.
+ * unexpected_message), or close or reset the TCP connection with no alert at all (common for
+ * cloud load balancers), or send a lone warning-level close_notify and then end the connection
+ * (seen from load balancers in production). Those also count as a refusal, but as weaker
+ * evidence. Every other warning-level alert, and a close_notify that is not alone or after which
+ * the connection stays open, is not a refusal.
+ *
+ * <p>A server or WAF may also refuse because it dislikes this unusual ClientHello rather than
+ * because it lacks the groups. So a refusal of the hybrid offer is only reported as NOT_SUPPORTED
+ * after a control: the identical ClientHello offering only classical groups (x25519, secp256r1)
+ * must get a HelloRetryRequest selecting one of them. Any other control outcome makes the result
+ * UNKNOWN. For the weaker refusals (anything but handshake_failure / insufficient_security) the
+ * hybrid offer is then sent once more and must be refused again, so one dropped connection is not
+ * enough; a HelloRetryRequest on that retry is SUPPORTED, anything else UNKNOWN. That is at most
+ * three connections per host, made one after another. Silence until the deadline is never a
+ * refusal: a packet filter or a slow host looks the same. A name that cannot be sent as SNI is not
+ * probed at all (UNKNOWN): the answer would describe the server's default virtual host, not this
+ * host.
  *
  * <p>The server is treated as hostile: at most {@link #MAX_RESPONSE_BYTES} are read, the whole
  * exchange is bounded by an {@link IoDeadline}, every length field is checked against the bytes
@@ -50,8 +62,12 @@ public final class PostQuantumKeyExchangeProbe {
     }
 
     /**
-     * group: the hybrid group the server picked (SUPPORTED only). alert: the alert name received
-     * (NOT_SUPPORTED, or UNKNOWN when some other alert came back). detail: a short reason, for logs.
+     * group: the hybrid group the server picked (SUPPORTED only). alert: how the hybrid offer was
+     * refused, from a fixed vocabulary - an alert name and number such as "handshake_failure (40)"
+     * (unlisted numbers as "alert (N)"), or {@link #CLOSED_WITHOUT_ALERT}, {@link
+     * #RESET_WITHOUT_ALERT}, {@link #CLOSE_NOTIFY_THEN_CLOSED}, {@link #CLOSE_NOTIFY_THEN_RESET}; two different refusals are joined with ", then ". Set for
+     * NOT_SUPPORTED, and for UNKNOWN when an alert or refusal came back but did not settle the
+     * answer. Never contains server-supplied text. detail: a short reason, for logs.
      */
     public record Result(Status status, String group, String alert, String detail) {
         static Result unknown(String detail) {
@@ -68,6 +84,61 @@ public final class PostQuantumKeyExchangeProbe {
         groups.put(0x11EB, "SecP256r1MLKEM768");
         groups.put(0x11ED, "SecP384r1MLKEM1024");
         return java.util.Collections.unmodifiableMap(groups);
+    }
+
+    /** Evidence strings for a refusal without any TLS alert. */
+    static final String CLOSED_WITHOUT_ALERT = "connection closed without an alert";
+
+    static final String RESET_WITHOUT_ALERT = "connection reset without an alert";
+
+    static final String CLOSE_NOTIFY_THEN_CLOSED = "close_notify (0), then connection closed";
+
+    static final String CLOSE_NOTIFY_THEN_RESET = "close_notify (0), then connection reset";
+
+    /** How the server refused a ClientHello outright. */
+    enum Refusal {
+        /** handshake_failure or insufficient_security: RFC 8446's own "no group in common" answer. */
+        NO_SHARED_GROUP,
+        /** Any other alert sent at level fatal (2). */
+        OTHER_FATAL_ALERT,
+        /** End of stream before a single reply byte. */
+        CLOSED,
+        /** TCP reset before a single reply byte. */
+        RESET,
+        /**
+         * The whole reply was one warning-level close_notify record, followed by end of stream or a
+         * reset with no further byte.
+         */
+        CLOSE_NOTIFY_THEN_CLOSED
+    }
+
+    /**
+     * One connection's outcome. refusal is set only when the server refused the ClientHello
+     * outright; result.alert() then holds the evidence string. awaitingClose: the reply so far is
+     * exactly one warning-level close_notify record - not a refusal by itself, only if the stream
+     * then ends (see {@link #readReply}).
+     */
+    record Attempt(Result result, Refusal refusal, boolean awaitingClose) {
+        Attempt(Result result, Refusal refusal) {
+            this(result, refusal, false);
+        }
+
+        static Attempt of(Result result) {
+            return new Attempt(result, null);
+        }
+
+        static Attempt unknown(String detail) {
+            return of(Result.unknown(detail));
+        }
+
+        boolean refused() {
+            return refusal != null;
+        }
+
+        /** A refusal other than the RFC's no-shared-group alerts: needs a second refusal to count. */
+        boolean weakRefusal() {
+            return refusal != null && refusal != Refusal.NO_SHARED_GROUP;
+        }
     }
 
     public static final List<String> OFFERED_GROUP_NAMES = List.copyOf(OFFERED_GROUPS.values());
@@ -94,7 +165,8 @@ public final class PostQuantumKeyExchangeProbe {
     private static final int SOCKET_TIMEOUT_MS = 5000;
     /**
      * Per connection, connect included; one round trip normally takes well under a second. At most
-     * two connections (probe + control), so this adds at most 10s to TLS_ANALYSIS's 45s per host.
+     * three connections (probe, control, probe again), so this adds at most 15s to TLS_ANALYSIS's
+     * 45s per host - and the third only follows two fast answers.
      */
     private static final Duration DEADLINE = Duration.ofSeconds(5);
 
@@ -106,6 +178,9 @@ public final class PostQuantumKeyExchangeProbe {
     private static final int EXT_KEY_SHARE = 51;
     private static final int TLS13 = 0x0304;
     private static final int MAX_PLAINTEXT_RECORD = 16384;
+    private static final int ALERT_LEVEL_WARNING = 1;
+    private static final int ALERT_LEVEL_FATAL = 2;
+    private static final int ALERT_CLOSE_NOTIFY = 0;
     private static final int ALERT_HANDSHAKE_FAILURE = 40;
     private static final int ALERT_INSUFFICIENT_SECURITY = 71;
     private static final List<Integer> CIPHER_SUITES = List.of(0x1301, 0x1302, 0x1303);
@@ -139,38 +214,54 @@ public final class PostQuantumKeyExchangeProbe {
     private static final String NO_SNI = "hostname cannot be sent as SNI - not probing the default virtual host";
 
     /**
-     * The hybrid offer, then the classical control only if the hybrid offer got a no-shared-group
-     * alert. Address, port and timeouts parameterised so tests can point this at a loopback server.
-     * Never throws.
+     * The hybrid offer; the classical control only if the hybrid offer was refused; and, for a
+     * refusal other than a no-shared-group alert, the hybrid offer once more after a successful
+     * control. At most three connections, one at a time, all to {@code address}. Address, port and
+     * timeouts parameterised so tests can point this at a loopback server. Never throws.
      */
     static Result probe(InetAddress address, int port, String hostname, Duration deadline, int socketTimeoutMs) {
         String sni = sniName(hostname);
         if (sni == null) {
             return Result.unknown(NO_SNI);
         }
-        Result pq = exchange(address, port, sni, OFFERED_GROUPS, deadline, socketTimeoutMs);
-        if (pq.status() != Status.NOT_SUPPORTED) {
-            return pq;
+        Attempt first = exchange(address, port, sni, OFFERED_GROUPS, deadline, socketTimeoutMs);
+        if (!first.refused()) {
+            return first.result();
         }
-        Result control = exchange(address, port, sni, CONTROL_GROUPS, deadline, socketTimeoutMs);
-        if (control.status() == Status.SUPPORTED) {
+        String refusal = first.result().alert();
+        Result control = exchange(address, port, sni, CONTROL_GROUPS, deadline, socketTimeoutMs).result();
+        if (control.status() != Status.SUPPORTED) {
+            String controlOutcome = control.alert() != null ? control.alert() : control.detail();
+            return Result.unknown("hybrid offer got " + refusal + " but the classical control failed (" + controlOutcome
+                    + ") - the server may be rejecting this ClientHello itself");
+        }
+        String controlOk = "classical control got a HelloRetryRequest selecting " + control.group();
+        if (!first.weakRefusal()) {
+            return new Result(Status.NOT_SUPPORTED, null, refusal, "hybrid offer got " + refusal + "; " + controlOk);
+        }
+        Attempt second = exchange(address, port, sni, OFFERED_GROUPS, deadline, socketTimeoutMs);
+        Result retry = second.result();
+        if (retry.status() == Status.SUPPORTED) {
             return new Result(
-                    Status.NOT_SUPPORTED,
+                    Status.SUPPORTED,
+                    retry.group(),
                     null,
-                    pq.alert(),
-                    "hybrid offer got " + pq.alert() + "; classical control got a HelloRetryRequest selecting "
-                            + control.group());
+                    "HelloRetryRequest selected " + retry.group() + " on the second hybrid offer (the first got "
+                            + refusal + ")");
         }
-        String controlOutcome = control.alert() != null ? control.alert() : control.detail();
-        return Result.unknown("hybrid offer got " + pq.alert() + " but the classical control failed (" + controlOutcome
-                + ") - the server may be rejecting this ClientHello itself");
+        if (!second.refused()) {
+            return Result.unknown("hybrid offer got " + refusal + " and the " + controlOk
+                    + ", but a second hybrid offer was inconclusive (" + retry.detail() + ")");
+        }
+        String evidence = refusal.equals(retry.alert()) ? refusal : refusal + ", then " + retry.alert();
+        return new Result(Status.NOT_SUPPORTED, null, evidence, "hybrid offer refused twice (" + evidence + "); " + controlOk);
     }
 
     /**
      * One connection: send a ClientHello offering {@code groups}, classify the reply. SUPPORTED here
      * means "HelloRetryRequest selecting one of {@code groups}". Never throws.
      */
-    private static Result exchange(
+    private static Attempt exchange(
             InetAddress address, int port, String sni, Map<Integer, String> groups, Duration deadline, int socketTimeoutMs) {
         try (Socket socket = new Socket();
                 IoDeadline.Guard guard = IoDeadline.closeAfter(socket, deadline)) {
@@ -180,37 +271,101 @@ public final class PostQuantumKeyExchangeProbe {
                 OutputStream out = socket.getOutputStream();
                 out.write(clientHello(sni, groups));
                 out.flush();
-                return readReply(socket.getInputStream(), groups);
+                return readReply(socket.getInputStream(), groups, guard);
             } catch (Exception e) {
-                return Result.unknown(guard.expired() ? "deadline exceeded" : "I/O failure: " + e.getClass().getSimpleName());
+                // Includes SocketTimeoutException (SO_TIMEOUT) and the deadline closing the socket:
+                // silence is never a refusal.
+                return Attempt.unknown(guard.expired() ? "deadline exceeded" : "I/O failure: " + e.getClass().getSimpleName());
             }
         } catch (Exception e) {
-            return Result.unknown("I/O failure: " + e.getClass().getSimpleName());
+            return Attempt.unknown("I/O failure: " + e.getClass().getSimpleName());
         }
     }
 
-    /** Reads until the reply can be classified, the byte cap is hit, or the peer closes. Each pass reads at least one byte, so at most MAX_RESPONSE_BYTES passes. */
-    private static Result readReply(InputStream in, Map<Integer, String> groups) throws java.io.IOException {
+    /**
+     * Reads until the reply can be classified, the byte cap is hit, or the peer closes. Each pass
+     * reads at least one byte, so at most MAX_RESPONSE_BYTES passes.
+     *
+     * <p>Only called once the whole ClientHello has been written. A close (read returns -1) or a
+     * reset before any reply byte is a refusal. The deadline closing the socket is not: the
+     * watchdog sets {@code guard.expired()} before it closes, and the blocked read then throws
+     * "Socket closed", not -1 or a reset. A read timeout throws SocketTimeoutException, which is
+     * not a SocketException and so propagates to {@link #exchange} as UNKNOWN.
+     */
+    private static Attempt readReply(InputStream in, Map<Integer, String> groups, IoDeadline.Guard guard)
+            throws java.io.IOException {
         byte[] buffer = new byte[MAX_RESPONSE_BYTES];
         int total = 0;
         while (total < buffer.length) {
-            int n = in.read(buffer, total, buffer.length - total);
+            int n;
+            try {
+                n = in.read(buffer, total, buffer.length - total);
+            } catch (java.net.SocketException e) {
+                if (total == 0 && !guard.expired() && isConnectionReset(e)) {
+                    return refusedAttempt(Refusal.RESET, RESET_WITHOUT_ALERT, "connection reset before any reply");
+                }
+                throw e;
+            }
             if (n < 0) {
-                Result result = classify(buffer, total, groups);
-                return result != null ? result : Result.unknown(total == 0 ? "connection closed with no reply" : "truncated reply");
+                if (total == 0) {
+                    return guard.expired()
+                            ? Attempt.unknown("deadline exceeded")
+                            : refusedAttempt(Refusal.CLOSED, CLOSED_WITHOUT_ALERT, "connection closed before any reply");
+                }
+                // These bytes already classified as incomplete on the previous pass.
+                return Attempt.unknown("truncated reply");
             }
             total += n;
-            Result result;
+            Attempt attempt;
             try {
-                result = classify(buffer, total, groups);
+                attempt = classifyAttempt(buffer, total, groups);
             } catch (RuntimeException e) {
-                return Result.unknown("parse failure: " + e.getClass().getSimpleName());
+                return Attempt.unknown("parse failure: " + e.getClass().getSimpleName());
             }
-            if (result != null) {
-                return result;
+            if (attempt != null) {
+                return attempt.awaitingClose() ? afterCloseNotify(in, guard) : attempt;
             }
         }
-        return Result.unknown("reply exceeded " + MAX_RESPONSE_BYTES + " bytes");
+        return Attempt.unknown("reply exceeded " + MAX_RESPONSE_BYTES + " bytes");
+    }
+
+    /**
+     * The reply so far is exactly one warning-level close_notify. One more read decides: end of
+     * stream or a reset makes it a refusal; any further byte makes it UNKNOWN; a read timeout or
+     * the deadline (the server sent close_notify but kept the connection open) propagates as
+     * UNKNOWN, like any other silence.
+     */
+    private static Attempt afterCloseNotify(InputStream in, IoDeadline.Guard guard) throws java.io.IOException {
+        int next;
+        try {
+            next = in.read();
+        } catch (java.net.SocketException e) {
+            if (!guard.expired() && isConnectionReset(e)) {
+                return refusedAttempt(
+                        Refusal.CLOSE_NOTIFY_THEN_CLOSED, CLOSE_NOTIFY_THEN_RESET, "warning close_notify, then a reset");
+            }
+            throw e;
+        }
+        if (next >= 0) {
+            return Attempt.unknown("bytes after a warning close_notify");
+        }
+        return guard.expired()
+                ? Attempt.unknown("deadline exceeded")
+                : refusedAttempt(Refusal.CLOSE_NOTIFY_THEN_CLOSED, CLOSE_NOTIFY_THEN_CLOSED, "warning close_notify, then end of stream");
+    }
+
+    private static Attempt refusedAttempt(Refusal refusal, String evidence, String detail) {
+        return new Attempt(new Result(Status.UNKNOWN, null, evidence, detail), refusal);
+    }
+
+    /**
+     * The JDK has no exception subtype for a TCP RST: its socket implementation reports ECONNRESET
+     * on read as a SocketException whose message is "Connection reset" (or "Connection reset by
+     * peer" on some paths). Any other SocketException is not treated as a refusal.
+     */
+    static boolean isConnectionReset(java.net.SocketException e) {
+        String message = e.getMessage();
+        return message != null && message.startsWith("Connection reset");
     }
 
     /** Classifies a complete reply. Pure; incomplete, oversized or malformed input is UNKNOWN. */
@@ -241,6 +396,12 @@ public final class PostQuantumKeyExchangeProbe {
     }
 
     static Result classify(byte[] data, int length, Map<Integer, String> groups) {
+        Attempt attempt = classifyAttempt(data, length, groups);
+        return attempt == null ? null : attempt.result();
+    }
+
+    /** {@link #classify}, keeping whether the reply was an outright refusal. */
+    static Attempt classifyAttempt(byte[] data, int length, Map<Integer, String> groups) {
         ByteArrayOutputStream handshake = new ByteArrayOutputStream();
         int pos = 0;
         int ccsSeen = 0;
@@ -253,10 +414,10 @@ public final class PostQuantumKeyExchangeProbe {
             int minor = data[pos + 2] & 0xFF;
             int recordLength = u16(data, pos + 3);
             if (major != 3 || minor > 3) {
-                return Result.unknown("not a TLS record");
+                return Attempt.unknown("not a TLS record");
             }
             if (recordLength == 0 || recordLength > MAX_PLAINTEXT_RECORD) {
-                return Result.unknown("invalid record length " + recordLength);
+                return Attempt.unknown("invalid record length " + recordLength);
             }
             if (length - pos - 5 < recordLength) {
                 return null;
@@ -266,13 +427,18 @@ public final class PostQuantumKeyExchangeProbe {
             switch (type) {
                 case CONTENT_ALERT -> {
                     if (handshake.size() > 0) {
-                        return Result.unknown("alert in the middle of a handshake message");
+                        return Attempt.unknown("alert in the middle of a handshake message");
                     }
-                    return alert(data, body, recordLength);
+                    Attempt alert = alert(data, body, recordLength);
+                    if (alert.awaitingClose() && (body != 5 || pos != length)) {
+                        // Must be the first record (no CCS before it) and nothing may follow it.
+                        return Attempt.unknown("warning close_notify not alone in the reply");
+                    }
+                    return alert;
                 }
                 case CONTENT_CHANGE_CIPHER_SPEC -> {
                     if (++ccsSeen > 1 || recordLength != 1 || data[body] != 1) {
-                        return Result.unknown("unexpected change_cipher_spec");
+                        return Attempt.unknown("unexpected change_cipher_spec");
                     }
                 }
                 case CONTENT_HANDSHAKE -> {
@@ -281,50 +447,67 @@ public final class PostQuantumKeyExchangeProbe {
                     if (message.length >= 4) {
                         int messageLength = u24(message, 1);
                         if (messageLength > MAX_RESPONSE_BYTES) {
-                            return Result.unknown("handshake message too long");
+                            return Attempt.unknown("handshake message too long");
                         }
                         if (message.length >= 4 + messageLength) {
                             // Anything after the first message (e.g. a CCS) is irrelevant to the answer.
-                            return serverHello(message, messageLength, groups);
+                            return Attempt.of(serverHello(message, messageLength, groups));
                         }
                     }
                 }
                 default -> {
-                    return Result.unknown("unexpected record type " + type);
+                    return Attempt.unknown("unexpected record type " + type);
                 }
             }
         }
     }
 
     /**
-     * Only handshake_failure and insufficient_security mean "no group in common" (RFC 8446 4.1.1).
-     * The level byte is not checked beyond being 1 or 2: TLS 1.3 says it can be ignored.
+     * Only handshake_failure and insufficient_security mean "no group in common" (RFC 8446 4.1.1);
+     * for those the level byte is not checked beyond being 1 or 2, as TLS 1.3 says it can be
+     * ignored. Any other alert is a (weaker) refusal only at level fatal (2). A warning-level
+     * close_notify comes back with awaitingClose set (see {@link #readReply}); any other
+     * warning-level alert is UNKNOWN and not a refusal.
      */
-    private static Result alert(byte[] data, int body, int recordLength) {
+    private static Attempt alert(byte[] data, int body, int recordLength) {
         if (recordLength != 2) {
-            return Result.unknown("malformed alert");
+            return Attempt.unknown("malformed alert");
         }
         int level = data[body] & 0xFF;
         int description = data[body + 1] & 0xFF;
-        if (level != 1 && level != 2) {
-            return Result.unknown("malformed alert");
+        if (level != ALERT_LEVEL_WARNING && level != ALERT_LEVEL_FATAL) {
+            return Attempt.unknown("malformed alert");
         }
         String name = alertName(description);
         if (description == ALERT_HANDSHAKE_FAILURE || description == ALERT_INSUFFICIENT_SECURITY) {
-            return new Result(Status.NOT_SUPPORTED, null, name, "server rejected every offered group");
+            return new Attempt(
+                    new Result(Status.NOT_SUPPORTED, null, name, "server rejected every offered group"),
+                    Refusal.NO_SHARED_GROUP);
         }
-        return new Result(Status.UNKNOWN, null, name, "unrelated alert");
+        if (level == ALERT_LEVEL_FATAL) {
+            return new Attempt(new Result(Status.UNKNOWN, null, name, "other fatal alert"), Refusal.OTHER_FATAL_ALERT);
+        }
+        if (description == ALERT_CLOSE_NOTIFY) {
+            return new Attempt(new Result(Status.UNKNOWN, null, name, "warning-level close_notify"), null, true);
+        }
+        return Attempt.of(new Result(Status.UNKNOWN, null, name, "warning-level alert"));
     }
 
+    /** {@code description} is one unsigned byte, so the result is always a fixed name plus 0-255. */
     private static String alertName(int description) {
         String name = switch (description) {
+            case 0 -> "close_notify";
             case 10 -> "unexpected_message";
+            case 20 -> "bad_record_mac";
+            case 22 -> "record_overflow";
             case 40 -> "handshake_failure";
             case 47 -> "illegal_parameter";
             case 50 -> "decode_error";
             case 70 -> "protocol_version";
             case 71 -> "insufficient_security";
             case 80 -> "internal_error";
+            case 86 -> "inappropriate_fallback";
+            case 90 -> "user_canceled";
             case 109 -> "missing_extension";
             case 112 -> "unrecognized_name";
             default -> "alert";

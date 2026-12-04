@@ -532,6 +532,17 @@ class TlsDecisionLogicTest {
     }
 
     @Test
+    void pq_notSupportedWithoutAnAlert_refusalFormIsTheEvidence() {
+        PostQuantumKeyExchangeProbe.Result closed = new PostQuantumKeyExchangeProbe.Result(
+                PostQuantumKeyExchangeProbe.Status.NOT_SUPPORTED, null, "connection closed without an alert", "refused twice");
+        RawFinding finding = TlsDecisionLogic.evaluate("www.example.com", withPq(true, closed), NOW).findings().stream()
+                .filter(f -> f.ruleId().equals(PQ_RULE))
+                .findFirst()
+                .orElseThrow();
+        assertThat(finding.evidence()).containsEntry("alertReceived", "connection closed without an alert");
+    }
+
+    @Test
     void pq_tls13AndSupported_noFindingAndEvaluated_soAnOpenFindingResolves() {
         TlsDecisionLogic.Evaluation evaluation = TlsDecisionLogic.evaluate("example.com", withPq(true, PQ_SUPPORTED), NOW);
         assertThat(evaluation.findings()).isEmpty();

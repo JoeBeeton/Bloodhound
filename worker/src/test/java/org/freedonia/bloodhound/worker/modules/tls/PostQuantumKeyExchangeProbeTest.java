@@ -655,15 +655,16 @@ class PostQuantumKeyExchangeProbeTest {
         }
     }
 
+    /** Another fatal alert is a refusal, but the control gets the same alert: UNKNOWN, no retry. */
     @Test
     @Timeout(20)
-    void loopback_otherAlert_unknown_controlNeverRuns() throws Exception {
+    void loopback_otherFatalAlertToEveryHello_unknownAfterControl() throws Exception {
         try (ServerSocket server = new ServerSocket(0)) {
             AtomicInteger connections = startFakeServer(server, (client, hello, control) -> reply(client, alert(2, 70)));
             Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
             assertThat(result.status()).isEqualTo(Status.UNKNOWN);
-            assertThat(result.alert()).isEqualTo("protocol_version (70)");
-            assertThat(settledCount(connections)).isEqualTo(1);
+            assertThat(result.detail()).contains("protocol_version (70)").contains("control failed");
+            assertThat(settledCount(connections)).isEqualTo(2);
         }
     }
 
@@ -686,14 +687,404 @@ class PostQuantumKeyExchangeProbeTest {
         }
     }
 
+    /** Closing on every hello, the control included, says nothing about post-quantum support. */
     @Test
     @Timeout(20)
-    void loopback_immediateClose_unknown_controlNeverRuns() throws Exception {
+    void loopback_closeOnEveryHello_unknownAfterControl_noRetry() throws Exception {
         try (ServerSocket server = new ServerSocket(0)) {
             AtomicInteger connections = startFakeServer(server, (client, hello, control) -> {});
-            assertThat(probeLoopback(server, Duration.ofSeconds(10), 5000).status()).isEqualTo(Status.UNKNOWN);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail())
+                    .contains("control failed")
+                    .contains(PostQuantumKeyExchangeProbe.CLOSED_WITHOUT_ALERT);
+            assertThat(settledCount(connections)).isEqualTo(2);
+        }
+    }
+
+    // ---- refusals without a no-shared-group alert ----
+
+    /** One connection's answer in the refusal tests. */
+    private interface Reply {
+        void send(Socket client) throws Exception;
+    }
+
+    private static final Reply CLOSE = client -> {};
+
+    private static final Reply RESET = client -> client.setSoLinger(true, 0); // close() then sends RST
+
+    private static final Reply HANG = client -> Thread.sleep(30_000);
+
+    private static Reply bytes(byte[] reply) {
+        return client -> reply(client, reply);
+    }
+
+    /** {@code pq[i]} answers the i-th hybrid offer (the last one repeats); {@code control} answers every control hello. */
+    private static AtomicInteger startScriptedServer(ServerSocket server, Reply control, Reply... pq) {
+        AtomicInteger pqSeen = new AtomicInteger();
+        return startFakeServer(server, (client, hello, isControl) -> {
+            if (isControl) {
+                control.send(client);
+            } else {
+                int i = pqSeen.getAndIncrement();
+                pq[Math.min(i, pq.length - 1)].send(client);
+            }
+        });
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_handshakeFailureThenControlOk_notSupported_withOneHybridAttempt() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), bytes(alert(2, 40)), bytes(hrr(0x11EC)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("handshake_failure (40)");
+            assertThat(settledCount(connections)).as("no second hybrid offer after a no-shared-group alert").isEqualTo(2);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_unexpectedMessageTwiceThenControlOk_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x0017)), bytes(alert(2, 10)), bytes(alert(2, 10)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("unexpected_message (10)");
+            assertThat(result.detail()).contains("refused twice").contains("secp256r1");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_cleanCloseTwiceThenControlOk_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), CLOSE, CLOSE);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("connection closed without an alert");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_resetTwiceThenControlOk_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), RESET, RESET);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("connection reset without an alert");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_differentRefusals_bothShownInTheEvidence() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            startScriptedServer(server, bytes(hrr(0x001D)), CLOSE, bytes(alert(2, 199)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("connection closed without an alert, then alert (199)");
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_weakRefusalThenNoSharedGroupAlertOnRetry_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            startScriptedServer(server, bytes(hrr(0x001D)), RESET, bytes(alert(2, 71)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("connection reset without an alert, then insufficient_security (71)");
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeThenHelloRetryRequestOnRetry_supported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), CLOSE, bytes(hrr(0x11EB)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.SUPPORTED);
+            assertThat(result.group()).isEqualTo("SecP256r1MLKEM768");
+            assertThat(result.alert()).isNull();
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeThenTimeoutOnRetry_unknown() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), CLOSE, HANG);
+            Result result = probeLoopback(server, Duration.ofMillis(1500), 60_000);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail()).contains("second hybrid offer was inconclusive").contains("deadline exceeded");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeThenGarbageOrUnofferedGroupOnRetry_unknown() throws Exception {
+        for (byte[] retry : new byte[][] {"HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(StandardCharsets.US_ASCII), hrr(0x001D)}) {
+            try (ServerSocket server = new ServerSocket(0)) {
+                startScriptedServer(server, bytes(hrr(0x001D)), CLOSE, bytes(retry));
+                assertThat(probeLoopback(server, Duration.ofSeconds(2), 1000).status()).isEqualTo(Status.UNKNOWN);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeThenControlFails_unknown_noRetry() throws Exception {
+        for (Reply control : new Reply[] {CLOSE, RESET, bytes(alert(2, 40)), HANG}) {
+            try (ServerSocket server = new ServerSocket(0)) {
+                AtomicInteger connections = startScriptedServer(server, control, CLOSE, CLOSE);
+                Result result = probeLoopback(server, Duration.ofMillis(1500), 60_000);
+                assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+                assertThat(result.detail()).contains("control failed");
+                assertThat(settledCount(connections)).isEqualTo(2);
+            }
+        }
+    }
+
+    /** SO_TIMEOUT ends it here (deadline far away): silence is not a refusal, and nothing else is tried. */
+    @Test
+    @Timeout(20)
+    void loopback_readTimeoutWithNoBytes_unknown_controlNeverRuns() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), HANG);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 500);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail()).contains("SocketTimeoutException");
+            assertThat(result.alert()).isNull();
             assertThat(settledCount(connections)).isEqualTo(1);
         }
+    }
+
+    /** Any warning-level alert but close_notify, whether the connection then stays open or closes. */
+    @ParameterizedTest
+    @ValueSource(ints = {10, 90, 112})
+    @Timeout(20)
+    void loopback_warningLevelAlertThenClose_notARefusal(int description) throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), sendThenClose(alert(1, description)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail()).isEqualTo("warning-level alert");
+            assertThat(settledCount(connections)).isEqualTo(1);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {10, 90, 112})
+    @Timeout(20)
+    void loopback_warningLevelAlert_notARefusal(int description) throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), bytes(alert(1, description)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail()).isEqualTo("warning-level alert");
+            assertThat(settledCount(connections)).isEqualTo(1);
+        }
+    }
+
+    // ---- warning-level close_notify ----
+
+    private static final byte[] CLOSE_NOTIFY = alert(1, 0);
+
+    /** Writes {@code reply}, then the handler closes the connection. */
+    private static Reply sendThenClose(byte[] reply) {
+        return client -> {
+            client.getOutputStream().write(reply);
+            client.getOutputStream().flush();
+        };
+    }
+
+    private static final Reply CLOSE_NOTIFY_THEN_CLOSE = sendThenClose(CLOSE_NOTIFY);
+
+    /** The pause lets the probe read the close_notify before the RST arrives. */
+    private static final Reply CLOSE_NOTIFY_THEN_RESET = client -> {
+        client.getOutputStream().write(CLOSE_NOTIFY);
+        client.getOutputStream().flush();
+        Thread.sleep(300);
+        client.setSoLinger(true, 0);
+    };
+
+    @Test
+    @Timeout(20)
+    void loopback_closeNotifyThenCloseTwice_controlOk_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections =
+                    startScriptedServer(server, bytes(hrr(0x001D)), CLOSE_NOTIFY_THEN_CLOSE, CLOSE_NOTIFY_THEN_CLOSE);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("close_notify (0), then connection closed");
+            assertThat(result.detail()).contains("refused twice").contains("x25519");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeNotifyThenReset_thenCloseNotifyThenClose_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            startScriptedServer(server, bytes(hrr(0x001D)), CLOSE_NOTIFY_THEN_RESET, CLOSE_NOTIFY_THEN_CLOSE);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert())
+                    .isEqualTo("close_notify (0), then connection reset, then close_notify (0), then connection closed");
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeNotifyThenClose_thenHelloRetryRequestOnRetry_supported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections =
+                    startScriptedServer(server, bytes(hrr(0x001D)), CLOSE_NOTIFY_THEN_CLOSE, bytes(hrr(0x11EC)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.SUPPORTED);
+            assertThat(result.group()).isEqualTo("X25519MLKEM768");
+            assertThat(settledCount(connections)).isEqualTo(3);
+        }
+    }
+
+    /** A TLS 1.2-only load balancer answers every TLS 1.3-only hello this way: the control fails. */
+    @Test
+    @Timeout(20)
+    void loopback_tls12OnlyHostClosingNotifyOnEveryHello_unknown() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            AtomicInteger connections =
+                    startScriptedServer(server, CLOSE_NOTIFY_THEN_CLOSE, CLOSE_NOTIFY_THEN_CLOSE, CLOSE_NOTIFY_THEN_CLOSE);
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+            assertThat(result.detail()).contains("control failed").contains("close_notify (0), then connection closed");
+            assertThat(settledCount(connections)).isEqualTo(2);
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_closeNotifyFollowedByMoreBytes_unknown_controlNeverRuns() throws Exception {
+        Reply sameWrite = sendThenClose(concat(CLOSE_NOTIFY, alert(2, 40)));
+        Reply laterWrite = client -> {
+            client.getOutputStream().write(CLOSE_NOTIFY);
+            client.getOutputStream().flush();
+            Thread.sleep(300);
+            client.getOutputStream().write(new byte[] {1});
+            client.getOutputStream().flush();
+        };
+        Reply afterCcs = sendThenClose(concat(CCS, CLOSE_NOTIFY));
+        for (Reply pq : new Reply[] {sameWrite, laterWrite, afterCcs}) {
+            try (ServerSocket server = new ServerSocket(0)) {
+                AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), pq);
+                Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+                assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+                assertThat(result.detail()).containsAnyOf("not alone", "bytes after");
+                assertThat(settledCount(connections)).isEqualTo(1);
+            }
+        }
+    }
+
+    /** close_notify, then the connection stays open: silence is not a refusal, whichever timer ends it. */
+    @Test
+    @Timeout(20)
+    void loopback_closeNotifyThenHang_unknown_controlNeverRuns() throws Exception {
+        for (int[] timers : new int[][] {{10_000, 500}, {1500, 60_000}}) {
+            try (ServerSocket server = new ServerSocket(0)) {
+                AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), bytes(CLOSE_NOTIFY));
+                Result result = probeLoopback(server, Duration.ofMillis(timers[0]), timers[1]);
+                assertThat(result.status()).isEqualTo(Status.UNKNOWN);
+                assertThat(result.detail()).containsAnyOf("SocketTimeoutException", "deadline exceeded");
+                assertThat(settledCount(connections)).isEqualTo(1);
+            }
+        }
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_fatalCloseNotifyTwice_controlOk_notSupported() throws Exception {
+        try (ServerSocket server = new ServerSocket(0)) {
+            startScriptedServer(server, bytes(hrr(0x001D)), bytes(alert(2, 0)), bytes(alert(2, 0)));
+            Result result = probeLoopback(server, Duration.ofSeconds(10), 5000);
+            assertThat(result.status()).isEqualTo(Status.NOT_SUPPORTED);
+            assertThat(result.alert()).isEqualTo("close_notify (0)");
+        }
+    }
+
+    @Test
+    void classify_warningCloseNotifyAlone_awaitsTheClose_notYetARefusal() {
+        PostQuantumKeyExchangeProbe.Attempt alone =
+                PostQuantumKeyExchangeProbe.classifyAttempt(CLOSE_NOTIFY, 7, PostQuantumKeyExchangeProbe.OFFERED_GROUPS);
+        assertThat(alone.awaitingClose()).isTrue();
+        assertThat(alone.refused()).isFalse();
+        assertThat(PostQuantumKeyExchangeProbe.parse(CLOSE_NOTIFY).status()).isEqualTo(Status.UNKNOWN);
+        byte[] withMore = concat(CLOSE_NOTIFY, new byte[] {21});
+        PostQuantumKeyExchangeProbe.Attempt notAlone = PostQuantumKeyExchangeProbe.classifyAttempt(
+                withMore, withMore.length, PostQuantumKeyExchangeProbe.OFFERED_GROUPS);
+        assertThat(notAlone.awaitingClose()).isFalse();
+        assertThat(notAlone.result().detail()).contains("not alone");
+    }
+
+    @Test
+    @Timeout(20)
+    void loopback_garbageReply_unknown_controlNeverRuns() throws Exception {
+        for (byte[] garbage : new byte[][] {
+            "HTTP/1.1 400 Bad Request\r\n\r\n".getBytes(StandardCharsets.US_ASCII), {(byte) 0x80, 0x2e, 0x02, 0x00, 0x00, 0x00}, {22, 3}
+        }) {
+            try (ServerSocket server = new ServerSocket(0)) {
+                AtomicInteger connections = startScriptedServer(server, bytes(hrr(0x001D)), client -> {
+                    client.getOutputStream().write(garbage);
+                    client.getOutputStream().flush();
+                    // then close: a partial or junk reply followed by a close is not a clean refusal
+                });
+                assertThat(probeLoopback(server, Duration.ofSeconds(5), 2000).status()).isEqualTo(Status.UNKNOWN);
+                assertThat(settledCount(connections)).isEqualTo(1);
+            }
+        }
+    }
+
+    /** Every combination of refusals and outcomes: never more than three connections per probe. */
+    @Test
+    @Timeout(120)
+    void loopback_neverMoreThanThreeConnections() throws Exception {
+        Reply[] answers = {
+            CLOSE, RESET, CLOSE_NOTIFY_THEN_CLOSE, bytes(alert(2, 10)), bytes(alert(2, 40)), bytes(hrr(0x11EC)), bytes(hrr(0x001D))
+        };
+        for (Reply control : answers) {
+            for (Reply pq : answers) {
+                try (ServerSocket server = new ServerSocket(0)) {
+                    AtomicInteger connections = startScriptedServer(server, control, pq);
+                    probeLoopback(server, Duration.ofSeconds(2), 1000);
+                    assertThat(settledCount(connections)).isLessThanOrEqualTo(3);
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"Connection reset, true", "Connection reset by peer, true", "Socket closed, false", "Broken pipe, false"})
+    void isConnectionReset_matchesOnlyTheJdkResetMessages(String message, boolean reset) {
+        assertThat(PostQuantumKeyExchangeProbe.isConnectionReset(new java.net.SocketException(message))).isEqualTo(reset);
+        assertThat(PostQuantumKeyExchangeProbe.isConnectionReset(new java.net.SocketException())).isFalse();
+    }
+
+    @Test
+    void parse_fatalOtherAlertIsARefusal_warningIsNot() {
+        assertThat(PostQuantumKeyExchangeProbe.classifyAttempt(alert(2, 10), 7, PostQuantumKeyExchangeProbe.OFFERED_GROUPS).refusal())
+                .isEqualTo(PostQuantumKeyExchangeProbe.Refusal.OTHER_FATAL_ALERT);
+        assertThat(PostQuantumKeyExchangeProbe.classifyAttempt(alert(1, 10), 7, PostQuantumKeyExchangeProbe.OFFERED_GROUPS).refusal())
+                .isNull();
+        assertThat(PostQuantumKeyExchangeProbe.classifyAttempt(alert(1, 40), 7, PostQuantumKeyExchangeProbe.OFFERED_GROUPS).refusal())
+                .isEqualTo(PostQuantumKeyExchangeProbe.Refusal.NO_SHARED_GROUP);
+        assertThat(PostQuantumKeyExchangeProbe.classifyAttempt(hrr(0x11EC), hrr(0x11EC).length, PostQuantumKeyExchangeProbe.OFFERED_GROUPS).refusal())
+                .isNull();
     }
 
     @Test
