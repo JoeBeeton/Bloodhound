@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -261,3 +261,94 @@ describe("FindingDetailModal - dismiss/reopen", () => {
     expect(onClose).not.toHaveBeenCalled();
   });
 });
+
+/**
+ * The backend recomputes the target's score inside the dismiss/accept-risk/reopen request
+ * (TriageScoreRecalculator), so a successful action must refresh every score-bearing query - the
+ * one on screen refetches, the rest are marked stale.
+ */
+describe("FindingDetailModal - score refresh after a triage action", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockRole = "ANALYST";
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const SCORE_KEYS = [
+    ["target", "t1"],
+    ["targets"],
+    ["score-history", "t1"],
+    ["dashboard"],
+    ["compare", "t1", ""],
+    ["portfolio", "p1"],
+    ["portfolios"],
+    ["portfolios-with-members"],
+  ];
+
+  /** Stands in for the target page's score widget: an active score-history query. */
+  function ScoreProbe({ fetchScore }: { fetchScore: () => Promise<number> }) {
+    const query = useQuery({ queryKey: ["score-history", "t1"], queryFn: fetchScore });
+    return <span>score: {query.data ?? "…"}</span>;
+  }
+
+  function renderWithScore(f: Finding) {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    for (const key of SCORE_KEYS) {
+      if (key[0] !== "score-history") queryClient.setQueryData(key, { cached: true });
+    }
+    let score = 60;
+    const fetchScore = vi.fn(async () => score);
+    const onClose = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ScoreProbe fetchScore={fetchScore} />
+        <FindingDetailModal finding={f} onClose={onClose} />
+      </QueryClientProvider>,
+    );
+    return { queryClient, fetchScore, onClose, setServerScore: (s: number) => (score = s) };
+  }
+
+  const noContent = { ok: true, status: 204, json: async () => undefined } as Response;
+
+  it.each([
+    ["Dismiss", "OPEN" as const],
+    ["Accept Risk", "OPEN" as const],
+    ["Reopen", "DISMISSED" as const],
+  ])("%s refetches the on-screen score and invalidates every other score query", async (button, status) => {
+    const user = userEvent.setup();
+    mockedApiFetch.mockResolvedValueOnce(noContent);
+    const { queryClient, fetchScore, onClose, setServerScore } = renderWithScore(finding({ status }));
+    expect(await screen.findByText("score: 60")).toBeInTheDocument();
+    expect(fetchScore).toHaveBeenCalledTimes(1);
+
+    setServerScore(72);
+    await user.click(screen.getByRole("button", { name: button }));
+
+    await waitFor(() => expect(onClose).toHaveBeenCalled());
+    expect(await screen.findByText("score: 72")).toBeInTheDocument();
+    expect(fetchScore).toHaveBeenCalledTimes(2);
+    for (const key of SCORE_KEYS) {
+      if (key[0] === "score-history") continue;
+      expect(queryClient.getQueryState(key)?.isInvalidated, key.join("/")).toBe(true);
+    }
+  });
+
+  it("a failed action (409) leaves the score queries alone", async () => {
+    const user = userEvent.setup();
+    mockedApiFetch.mockResolvedValueOnce(
+      jsonResponse({ message: "only an open finding can be dismissed" }, { ok: false, status: 409 }),
+    );
+    const { queryClient, fetchScore } = renderWithScore(finding({ status: "OPEN" }));
+    expect(await screen.findByText("score: 60")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Dismiss" }));
+
+    expect(await screen.findByText("only an open finding can be dismissed")).toBeInTheDocument();
+    expect(fetchScore).toHaveBeenCalledTimes(1);
+    expect(queryClient.getQueryState(["target", "t1"])?.isInvalidated).toBe(false);
+  });
+});
+

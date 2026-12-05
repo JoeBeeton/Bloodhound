@@ -44,6 +44,25 @@ public class ScoreSnapshotService {
      * had the chance to accumulate those findings.
      */
     public ScoreSnapshot computeAndPersist(UUID targetId, UUID scanRunId) {
+        Scores scores = compute(targetId);
+        return scoreSnapshotRepository.insert(targetId, scanRunId, scores.full(), scores.tier1Only());
+    }
+
+    /**
+     * Same computation as {@link #computeAndPersist}, after a user's triage action rather than a
+     * scan run: persisted with no scan_run_id, and coalesced into the target's latest snapshot
+     * when that is itself a triage snapshot younger than {@code coalesceWindowSeconds} (see
+     * {@link ScoreSnapshotRepository#insertOrCoalesceTriage}). Only call through
+     * {@link TriageScoreRecalculator}, which serialises recomputes per target.
+     */
+    void computeAndPersistForTriage(UUID targetId, long coalesceWindowSeconds) {
+        Scores scores = compute(targetId);
+        scoreSnapshotRepository.insertOrCoalesceTriage(targetId, scores.full(), scores.tier1Only(), coalesceWindowSeconds);
+    }
+
+    private record Scores(ScoreResult full, ScoreResult tier1Only) {}
+
+    private Scores compute(UUID targetId) {
         List<Finding> openFindings = findingRepository.findOpenForScoring(targetId);
         var ruleWeights = ruleWeightRepository.findAllWeights();
 
@@ -55,7 +74,6 @@ public class ScoreSnapshotService {
                 .filter(f -> !TIER2_ONLY_CATEGORY.equals(f.category()))
                 .toList();
         ScoreResult tier1Only = ScoringEngine.compute(tier1Findings, ruleWeights);
-
-        return scoreSnapshotRepository.insert(targetId, scanRunId, full, tier1Only);
+        return new Scores(full, tier1Only);
     }
 }

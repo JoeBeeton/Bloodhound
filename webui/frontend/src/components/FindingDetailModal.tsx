@@ -1,6 +1,7 @@
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
 import { apiFetch, readErrorMessage } from "../lib/apiClient";
+import { invalidateScoreQueries } from "../lib/scoring";
 import { useAuth } from "../lib/useAuth";
 import { Modal } from "./Modal";
 import { ScoreImpactBadge } from "./ScoreImpactBadge";
@@ -119,10 +120,13 @@ export function FindingDetailModal({ finding, onClose }: { finding: Finding | Or
   // the org-wide Findings page, scan detail) each with their own query key prefix - a broad
   // predicate match rather than enumerating every one keeps this working regardless of which
   // page opened this modal, and doesn't need updating if a future page adds it too.
+  // The score changes too: the backend recomputes it as part of the dismiss/accept-risk/reopen
+  // request itself, so the target score, trend, Compare and portfolio views refetch with it.
   function invalidateAnyFindingsQuery() {
     queryClient.invalidateQueries({
       predicate: (query) => typeof query.queryKey[0] === "string" && query.queryKey[0].toLowerCase().includes("finding"),
     });
+    invalidateScoreQueries(queryClient);
   }
 
   const dismissMutation = useMutation({

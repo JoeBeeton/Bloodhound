@@ -18,6 +18,7 @@ import { ScoreTrendChart } from "../components/ScoreTrendChart";
 import { Shell } from "../components/Shell";
 import { apiFetch, totalCountFromResponse } from "../lib/apiClient";
 import { SCHEDULE_OPTIONS } from "../lib/schedule";
+import { invalidateScoreQueries, latestScanRunId } from "../lib/scoring";
 import type { Finding, FindingCategory, ScanRunDetail, Severity, ScoreSnapshot, Target, TargetType } from "../lib/types";
 import { useAuth } from "../lib/useAuth";
 import { usePageTitle } from "../lib/usePageTitle";
@@ -456,6 +457,9 @@ export function TargetDetailPage() {
       setPendingBulkDismiss(null);
       setSelectedFindingIds(new Set());
       queryClient.invalidateQueries({ queryKey: ["findings", targetId] });
+      // Every dismiss request has returned by now, and the backend recomputes the score within
+      // those requests, so the refetched score includes the whole batch.
+      invalidateScoreQueries(queryClient);
     },
   });
   // Server-ordered by severity by default; "sort by score impact" answers the
@@ -819,7 +823,7 @@ export function TargetDetailPage() {
         </h2>
         <FindingDiffView
           targetId={targetId}
-          runId={scoreHistoryQuery.data?.at(-1)?.scanRunId ?? undefined}
+          runId={latestScanRunId(scoreHistoryQuery.data)}
           onSelectFinding={setSelectedFinding}
         />
       </div>

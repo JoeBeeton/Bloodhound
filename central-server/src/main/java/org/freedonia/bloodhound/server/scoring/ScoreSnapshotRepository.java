@@ -14,7 +14,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
-/** Append-only: score_snapshots rows are only ever inserted, never updated or deleted. */
+/**
+ * Append-only for scan-run snapshots: a row with a scan_run_id is only ever inserted, never
+ * updated or deleted. The one exception is a triage snapshot (scan_run_id NULL, see
+ * {@link #insertOrCoalesceTriage}), which may be overwritten by the next triage recompute for the
+ * same target within a short window.
+ */
 @Repository
 public class ScoreSnapshotRepository {
 
@@ -29,7 +34,8 @@ public class ScoreSnapshotRepository {
     private final RowMapper<ScoreSnapshot> rowMapper = (rs, rowNum) -> new ScoreSnapshot(
             UUID.fromString(rs.getString("id")),
             UUID.fromString(rs.getString("target_id")),
-            UUID.fromString(rs.getString("scan_run_id")),
+            // NULL on a triage snapshot (see insertOrCoalesceTriage) - no scan run backs it.
+            rs.getString("scan_run_id") != null ? UUID.fromString(rs.getString("scan_run_id")) : null,
             rs.getTimestamp("computed_at").toInstant(),
             rs.getBigDecimal("overall_score"),
             rs.getString("grade"),
@@ -39,7 +45,7 @@ public class ScoreSnapshotRepository {
             rs.getString("tier1_grade"),
             readMapOrNull(rs.getString("tier1_category_scores"), new TypeReference<Map<String, BigDecimal>>() {}));
 
-    /** Persists both the full score and the Tier-1-only "fair comparison" score from the same scan run. */
+    /** Persists both the full score and the Tier-1-only "fair comparison" score from the same scan run ({@code scanRunId} null for a triage snapshot). */
     public ScoreSnapshot insert(UUID targetId, UUID scanRunId, ScoreResult full, ScoreResult tier1Only) {
         UUID id = UUID.randomUUID();
         jdbc.update(
@@ -57,6 +63,37 @@ public class ScoreSnapshotRepository {
                 tier1Only.grade(),
                 writeJson(tier1Only.categoryScores()));
         return findById(id).orElseThrow();
+    }
+
+    /**
+     * Records the score after a user's triage action (dismiss / accept risk / reopen), which
+     * belongs to no scan run: scan_run_id is NULL. If the target's latest snapshot is itself a
+     * triage snapshot computed less than {@code coalesceWindowSeconds} ago, that row is
+     * overwritten with the new figures and computed_at moves to now, instead of inserting another
+     * row - so someone toggling findings (or a bulk dismiss firing one request per finding) adds
+     * at most one row per window per target, while the latest row still always holds the score
+     * from the newest recompute. A scan-run snapshot is never overwritten: if one is the latest,
+     * a new row is inserted. The caller (TriageScoreRecalculator) runs at most one recompute per
+     * target at a time, so this update-or-insert does not race with itself.
+     */
+    public void insertOrCoalesceTriage(UUID targetId, ScoreResult full, ScoreResult tier1Only, long coalesceWindowSeconds) {
+        int updated = jdbc.update(
+                "UPDATE score_snapshots SET computed_at = now(), overall_score = ?, grade = ?, category_scores = ?::jsonb, "
+                        + "finding_counts = ?::jsonb, tier1_overall_score = ?, tier1_grade = ?, tier1_category_scores = ?::jsonb "
+                        + "WHERE id = (SELECT id FROM score_snapshots WHERE target_id = ? ORDER BY computed_at DESC LIMIT 1) "
+                        + "AND scan_run_id IS NULL AND computed_at > now() - make_interval(secs => ?)",
+                full.overallScore(),
+                full.grade(),
+                writeJson(full.categoryScores()),
+                writeJson(full.findingCounts()),
+                tier1Only.overallScore(),
+                tier1Only.grade(),
+                writeJson(tier1Only.categoryScores()),
+                targetId,
+                (double) coalesceWindowSeconds);
+        if (updated == 0) {
+            insert(targetId, null, full, tier1Only);
+        }
     }
 
     public Optional<ScoreSnapshot> findById(UUID id) {

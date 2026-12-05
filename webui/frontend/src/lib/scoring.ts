@@ -1,4 +1,5 @@
-import type { ScoreCategory } from "./types";
+import type { QueryClient } from "@tanstack/react-query";
+import type { ScoreCategory, ScoreSnapshot } from "./types";
 
 /** Mirrors ScoringEngine.CATEGORY_WEIGHTS on the backend exactly. */
 export const CATEGORY_WEIGHTS: Record<ScoreCategory, number> = {
@@ -30,4 +31,41 @@ export function unscoredCategoryExplanation(category: string): string {
     UNSCORED_CATEGORY_REASON[category] ??
     "This finding's category isn't part of the overall score."
   );
+}
+
+/**
+ * Query key prefixes whose data carries a target's score (latest snapshot, score history, or a
+ * blend of them). The backend writes a new score snapshot as soon as a finding is dismissed,
+ * accepted as a risk or reopened (TriageScoreRecalculator), so after any of those every one of
+ * these is stale. Only queries currently on screen refetch; the rest are just marked stale.
+ */
+const SCORE_QUERY_PREFIXES = [
+  "target",
+  "targets",
+  "score-history",
+  "dashboard",
+  "compare",
+  "portfolio",
+  "portfolios",
+  "portfolios-with-members",
+] as const;
+
+export function invalidateScoreQueries(queryClient: QueryClient): Promise<void> {
+  return Promise.all(SCORE_QUERY_PREFIXES.map((prefix) => queryClient.invalidateQueries({ queryKey: [prefix] }))).then(
+    () => undefined,
+  );
+}
+
+/**
+ * The scan run behind the newest snapshot that came from a scan. A snapshot written after a
+ * triage action has no scan run (scanRunId null), so the latest snapshot is not always the one
+ * to take the run from - e.g. for the "compare with previous scan" diff.
+ */
+export function latestScanRunId(history: ScoreSnapshot[] | undefined): string | undefined {
+  if (!history) return undefined;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const runId = history[i].scanRunId;
+    if (runId) return runId;
+  }
+  return undefined;
 }

@@ -19,6 +19,7 @@ import org.freedonia.bloodhound.server.jobqueue.ScanRunRepository;
 import org.freedonia.bloodhound.server.scoring.RuleWeightRepository;
 import org.freedonia.bloodhound.server.scoring.ScoreImpact;
 import org.freedonia.bloodhound.server.scoring.ScoreImpactCalculator;
+import org.freedonia.bloodhound.server.scoring.TriageScoreRecalculator;
 import org.freedonia.bloodhound.server.target.Target;
 import org.freedonia.bloodhound.server.target.TargetRepository;
 import org.springframework.http.HttpHeaders;
@@ -53,6 +54,7 @@ public class FindingController {
     private final RuleWeightRepository ruleWeightRepository;
     private final ObjectMapper objectMapper;
     private final AuditLogRepository auditLogRepository;
+    private final TriageScoreRecalculator triageScoreRecalculator;
 
     public FindingController(
             FindingRepository findingRepository,
@@ -60,13 +62,15 @@ public class FindingController {
             ScanRunRepository scanRunRepository,
             RuleWeightRepository ruleWeightRepository,
             ObjectMapper objectMapper,
-            AuditLogRepository auditLogRepository) {
+            AuditLogRepository auditLogRepository,
+            TriageScoreRecalculator triageScoreRecalculator) {
         this.findingRepository = findingRepository;
         this.targetRepository = targetRepository;
         this.scanRunRepository = scanRunRepository;
         this.ruleWeightRepository = ruleWeightRepository;
         this.objectMapper = objectMapper;
         this.auditLogRepository = auditLogRepository;
+        this.triageScoreRecalculator = triageScoreRecalculator;
     }
 
     /**
@@ -384,6 +388,11 @@ public class FindingController {
                 id.toString(),
                 "ruleId=" + finding.ruleId() + " affectedAsset=" + finding.affectedAsset()
                         + (reason == null || reason.isBlank() ? "" : " reason=" + reason));
+        // Every successful transition here moves the finding into or out of OPEN, the only status
+        // the score counts, so the score always changes. The UPDATE above is already committed
+        // (no surrounding transaction), and recalculate() never throws - see its own javadoc.
+        // A 409 (no row changed) returns before this, so a no-op never recomputes.
+        triageScoreRecalculator.recalculate(finding.targetId());
         return ResponseEntity.noContent().build();
     }
 
@@ -414,6 +423,8 @@ public class FindingController {
                 id.toString(),
                 "ruleId=" + finding.ruleId() + " affectedAsset=" + finding.affectedAsset()
                         + (reason == null || reason.isBlank() ? "" : " reason=" + reason));
+        // Same as dismissFinding: the finding left/entered OPEN, so the score changed.
+        triageScoreRecalculator.recalculate(finding.targetId());
         return ResponseEntity.noContent().build();
     }
 
@@ -433,6 +444,8 @@ public class FindingController {
                 "FINDING",
                 id.toString(),
                 "ruleId=" + finding.ruleId() + " affectedAsset=" + finding.affectedAsset());
+        // Same as dismissFinding: the finding left/entered OPEN, so the score changed.
+        triageScoreRecalculator.recalculate(finding.targetId());
         return ResponseEntity.noContent().build();
     }
 

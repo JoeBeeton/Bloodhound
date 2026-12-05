@@ -129,7 +129,7 @@ export const SEVERITIES = ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"] as const
 
 export interface ScoreSnapshot {
   id: string;
-  /** Null on a portfolio's blended history point (see PortfolioService#computeBlendedHistory) - no single real scan run backs a blend of several targets' own snapshots. */
+  /** Null on a portfolio's blended history point (see PortfolioService#computeBlendedHistory) - no single real scan run backs a blend of several targets' own snapshots - and on a snapshot recomputed after a finding was dismissed, accepted as a risk or reopened (see TriageScoreRecalculator). */
   scanRunId: string | null;
   computedAt: string;
   overallScore: number;

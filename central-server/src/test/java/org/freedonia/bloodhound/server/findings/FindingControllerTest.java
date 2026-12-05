@@ -23,6 +23,9 @@ import org.freedonia.bloodhound.server.findings.dto.OrgFindingSummary;
 import org.freedonia.bloodhound.server.jobqueue.ScanRun;
 import org.freedonia.bloodhound.server.jobqueue.ScanRunRepository;
 import org.freedonia.bloodhound.server.scoring.RuleWeightRepository;
+import org.freedonia.bloodhound.server.scoring.ScoreSnapshotService;
+import org.freedonia.bloodhound.server.scoring.TriageScoreRecalculator;
+import org.freedonia.bloodhound.server.scoring.TriageScoreRecalculatorTestAccess;
 import org.freedonia.bloodhound.server.target.Target;
 import org.freedonia.bloodhound.server.target.TargetRepository;
 import org.junit.jupiter.api.Test;
@@ -37,8 +40,15 @@ class FindingControllerTest {
     private final RuleWeightRepository ruleWeightRepository = mock(RuleWeightRepository.class);
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final AuditLogRepository auditLogRepository = mock(AuditLogRepository.class);
+    private final TriageScoreRecalculator triageScoreRecalculator = mock(TriageScoreRecalculator.class);
     private final FindingController controller = new FindingController(
-            findingRepository, targetRepository, scanRunRepository, ruleWeightRepository, objectMapper, auditLogRepository);
+            findingRepository,
+            targetRepository,
+            scanRunRepository,
+            ruleWeightRepository,
+            objectMapper,
+            auditLogRepository,
+            triageScoreRecalculator);
 
     private final UUID orgId = UUID.randomUUID();
     private final UUID targetId = UUID.randomUUID();
@@ -579,5 +589,114 @@ class FindingControllerTest {
 
         assertThat(response.getStatusCode().value()).isEqualTo(409);
         assertThat(((FindingController.ErrorMessageResponse) response.getBody()).message()).contains("dismissed");
+    }
+
+    // --- score recompute after a triage action (see TriageScoreRecalculator) ---
+
+    private void stubOwned(UUID findingId, String status) {
+        when(findingRepository.findById(findingId)).thenReturn(Optional.of(finding(findingId, status)));
+        when(targetRepository.findByIdAndOrganization(targetId, orgId)).thenReturn(Optional.of(target()));
+    }
+
+    @Test
+    void dismissFinding_success_recomputesThatFindingsTargetScoreOnce_afterTheStatusChange() {
+        UUID findingId = UUID.randomUUID();
+        stubOwned(findingId, "OPEN");
+        when(findingRepository.dismiss(findingId, null)).thenReturn(1);
+
+        controller.dismissFinding(findingId, null, analyst);
+
+        var inOrder = org.mockito.Mockito.inOrder(findingRepository, triageScoreRecalculator);
+        inOrder.verify(findingRepository).dismiss(findingId, null);
+        inOrder.verify(triageScoreRecalculator).recalculate(targetId);
+        verify(triageScoreRecalculator, org.mockito.Mockito.times(1)).recalculate(any());
+    }
+
+    @Test
+    void acceptRiskFinding_success_recomputesTargetScore() {
+        UUID findingId = UUID.randomUUID();
+        stubOwned(findingId, "OPEN");
+        when(findingRepository.acceptRisk(findingId, null)).thenReturn(1);
+
+        controller.acceptRiskFinding(findingId, null, analyst);
+
+        verify(triageScoreRecalculator, org.mockito.Mockito.times(1)).recalculate(targetId);
+    }
+
+    @Test
+    void reopenFinding_success_recomputesTargetScore() {
+        UUID findingId = UUID.randomUUID();
+        stubOwned(findingId, "ACCEPTED_RISK");
+        when(findingRepository.reopen(findingId)).thenReturn(1);
+
+        controller.reopenFinding(findingId, analyst);
+
+        verify(triageScoreRecalculator, org.mockito.Mockito.times(1)).recalculate(targetId);
+    }
+
+    @Test
+    void noOpStatusChanges_409_neverRecompute() {
+        // Already DISMISSED (dismiss/accept-risk only move FROM OPEN) and already OPEN (reopen only
+        // moves FROM DISMISSED/ACCEPTED_RISK): the UPDATE changes no row, so the score can't have moved.
+        UUID dismissed = UUID.randomUUID();
+        stubOwned(dismissed, "DISMISSED");
+        when(findingRepository.dismiss(dismissed, null)).thenReturn(0);
+        when(findingRepository.acceptRisk(dismissed, null)).thenReturn(0);
+        UUID open = UUID.randomUUID();
+        when(findingRepository.findById(open)).thenReturn(Optional.of(finding(open, "OPEN")));
+        when(findingRepository.reopen(open)).thenReturn(0);
+
+        assertThat(controller.dismissFinding(dismissed, null, analyst).getStatusCode().value()).isEqualTo(409);
+        assertThat(controller.acceptRiskFinding(dismissed, null, analyst).getStatusCode().value()).isEqualTo(409);
+        assertThat(controller.reopenFinding(open, analyst).getStatusCode().value()).isEqualTo(409);
+
+        verify(triageScoreRecalculator, org.mockito.Mockito.never()).recalculate(any());
+    }
+
+    @Test
+    void crossOrganisationTriage_404_neverMutatesOrRecomputesAnything() {
+        // The finding exists but its target belongs to another organisation: requireOwnedFinding
+        // rejects it before any UPDATE or score computation.
+        UUID findingId = UUID.randomUUID();
+        when(findingRepository.findById(findingId)).thenReturn(Optional.of(finding(findingId, "OPEN")));
+        when(targetRepository.findByIdAndOrganization(targetId, orgId)).thenReturn(Optional.empty());
+
+        assertThatThrownBy(() -> controller.dismissFinding(findingId, null, analyst))
+                .isInstanceOf(ResponseStatusException.class)
+                .satisfies(e -> assertThat(((ResponseStatusException) e).getStatusCode().value()).isEqualTo(404));
+        assertThatThrownBy(() -> controller.acceptRiskFinding(findingId, null, analyst))
+                .isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> controller.reopenFinding(findingId, analyst)).isInstanceOf(ResponseStatusException.class);
+
+        verify(findingRepository, org.mockito.Mockito.never()).dismiss(any(), any());
+        verify(findingRepository, org.mockito.Mockito.never()).acceptRisk(any(), any());
+        verify(findingRepository, org.mockito.Mockito.never()).reopen(any());
+        verify(triageScoreRecalculator, org.mockito.Mockito.never()).recalculate(any());
+    }
+
+    @Test
+    void viewerTriage_403_neverRecomputes() {
+        UUID findingId = UUID.randomUUID();
+        assertThatThrownBy(() -> controller.dismissFinding(findingId, null, principal)).isInstanceOf(ResponseStatusException.class);
+        assertThatThrownBy(() -> controller.reopenFinding(findingId, principal)).isInstanceOf(ResponseStatusException.class);
+        verify(triageScoreRecalculator, org.mockito.Mockito.never()).recalculate(any());
+    }
+
+    @Test
+    void scoringFailure_doesNotFailTheRequest_statusChangeStands() {
+        ScoreSnapshotService failingScoring = mock(ScoreSnapshotService.class);
+        TriageScoreRecalculator realRecalculator = TriageScoreRecalculatorTestAccess.withFailingScoring(failingScoring);
+        FindingController withRealRecalculator = new FindingController(
+                findingRepository, targetRepository, scanRunRepository, ruleWeightRepository, objectMapper,
+                auditLogRepository, realRecalculator);
+        UUID findingId = UUID.randomUUID();
+        stubOwned(findingId, "OPEN");
+        when(findingRepository.dismiss(findingId, null)).thenReturn(1);
+
+        ResponseEntity<?> response = withRealRecalculator.dismissFinding(findingId, null, analyst);
+
+        assertThat(response.getStatusCode().value()).isEqualTo(204);
+        verify(findingRepository).dismiss(findingId, null);
+        TriageScoreRecalculatorTestAccess.verifyAttempted(failingScoring, targetId);
     }
 }
