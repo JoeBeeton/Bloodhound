@@ -231,7 +231,7 @@ public class NaabuFetcher {
             ScheduledFuture<?> deadline = WATCHDOG.schedule(
                     () -> {
                         timedOut.set(true);
-                        started.destroyForcibly();
+                        killTree(started);
                     },
                     hardTimeoutSeconds,
                     TimeUnit.SECONDS);
@@ -243,7 +243,7 @@ public class NaabuFetcher {
             }
             boolean exited = started.waitFor(EXIT_WAIT_SECONDS, TimeUnit.SECONDS);
             if (!exited) {
-                started.destroyForcibly();
+                killTree(started);
             }
             stderrDrain.join(2000);
             String stderr = abbreviate(stderrTail.text());
@@ -279,9 +279,19 @@ public class NaabuFetcher {
             throw new ScanModuleException("naabu scan of " + ip + " was interrupted", e);
         } finally {
             if (process != null && process.isAlive()) {
-                process.destroyForcibly();
+                killTree(process);
             }
         }
+    }
+
+    /**
+     * Descendants too, and listed before the parent dies (they are re-parented after): a surviving
+     * child keeps the stdout pipe open, so reading it would outlast the hard timeout.
+     */
+    private static void killTree(Process process) {
+        List<ProcessHandle> descendants = process.descendants().toList();
+        process.destroyForcibly();
+        descendants.forEach(ProcessHandle::destroyForcibly);
     }
 
     record StdoutResult(List<Integer> ports, boolean overflowed) {}

@@ -100,11 +100,16 @@ class NaabuFetcherTest {
                 .hasMessageContaining("no valid ipv4 or ipv6 targets");
     }
 
+    /**
+     * The trailing command makes every shell run sleep as a child. A bare "sleep 60" is exec'd in
+     * place by bash but forked by dash (CI's sh), where killing only the shell left sleep holding
+     * stdout open and the read blocked for the full minute.
+     */
     @Test
     void timeoutKillsTheProcessAndFails() {
         long start = System.nanoTime();
 
-        assertThatThrownBy(() -> fake("sleep 60", 2).scanOpenPorts(IP))
+        assertThatThrownBy(() -> fake("sleep 60; exit 0", 2).scanOpenPorts(IP))
                 .isInstanceOf(ScanModuleException.class)
                 .hasMessageContaining("exceeded the hard 2s timeout");
 
