@@ -400,8 +400,14 @@ services:
   # against here.
   zap:
     image: zaproxy/zap-stable
+    # init: ZAP's java process never reaps the Firefox processes it orphans; as PID 1 it collected
+    # hundreds of zombies until the pids limit below stopped it working. tini reaps them.
+    init: true
+    # Restarts ZAP daily and whenever it stops answering or nears the pids limit - see the script.
+    volumes:
+      - ./scripts/zap-supervise.sh:/opt/bloodhound/zap-supervise.sh:ro
     command: >
-      zap.sh -Xmx2560m -daemon -host 0.0.0.0 -port 8080
+      /opt/bloodhound/zap-supervise.sh -Xmx2560m -daemon -host 0.0.0.0 -port 8080
       -config api.disablekey=false
       -config api.key=${ZAP_API_KEY}
       -config api.addrs.addr.name=.*

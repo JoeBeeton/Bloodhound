@@ -35,6 +35,7 @@ import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLEngine;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509ExtendedTrustManager;
+import org.freedonia.bloodhound.common.net.OneShotHttpClient;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.worker.ratelimit.HostnameRateLimiter;
@@ -501,7 +502,6 @@ public class ExposedPathFetcher {
                 throw new IllegalStateException("TLS unavailable in this JVM", e);
             }
         }
-        HttpClient client = clientBuilder.build();
         HttpRequest.Builder builder = HttpRequest.newBuilder(uri)
                 .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_S))
                 .header("User-Agent", ScanUserAgent.VALUE);
@@ -510,21 +510,26 @@ public class ExposedPathFetcher {
         } else {
             builder.GET();
         }
+        return OneShotHttpClient.call(clientBuilder, client -> exchange(client, builder.build(), skipBody));
+    }
 
+    private static ProbeResponse exchange(HttpClient client, HttpRequest request, boolean skipBody)
+            throws IOException, InterruptedException {
+        String url = request.uri().toString();
         if (skipBody) {
             HttpResponse<Void> response = SafeHttpGet.send(
-                    client, builder.build(), HttpResponse.BodyHandlers.discarding(), PROBE_TOTAL_DEADLINE);
+                    client, request, HttpResponse.BodyHandlers.discarding(), PROBE_TOTAL_DEADLINE);
             return new ProbeResponse(
                     response.statusCode(),
                     response.headers().firstValue("content-type").orElse(null),
                     contentLength(response),
                     "",
-                    uri.toString(),
+                    url,
                     response.headers().firstValue("location").orElse(null));
         }
 
         HttpResponse<InputStream> response = SafeHttpGet.send(
-                client, builder.build(), HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
+                client, request, HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
         byte[] buf = new byte[BODY_LIMIT_BYTES];
         int read;
         try (InputStream is = response.body()) {
@@ -533,10 +538,10 @@ public class ExposedPathFetcher {
         String body = new String(buf, 0, read, StandardCharsets.UTF_8);
         return new ProbeResponse(
                 response.statusCode(), response.headers().firstValue("content-type").orElse(null), (long) read, body,
-                uri.toString(), response.headers().firstValue("location").orElse(null));
+                url, response.headers().firstValue("location").orElse(null));
     }
 
-    private Long contentLength(HttpResponse<?> response) {
+    private static Long contentLength(HttpResponse<?> response) {
         OptionalLong cl = response.headers().firstValueAsLong("content-length");
         return cl.isPresent() ? cl.getAsLong() : null;
     }
@@ -616,9 +621,8 @@ public class ExposedPathFetcher {
         URI uri = URI.create("http://" + hostname + ":15672/api/whoami");
         try {
             SafeAddressValidator.requireSafeIfResolvable(uri.getHost());
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(ALT_PORT_CONNECT_TIMEOUT_S))
-                    .build();
+            HttpClient.Builder clientBuilder =
+                    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(ALT_PORT_CONNECT_TIMEOUT_S));
             HttpRequest request = HttpRequest.newBuilder(uri)
                     .timeout(Duration.ofSeconds(REQUEST_TIMEOUT_S))
                     .header("User-Agent", ScanUserAgent.VALUE)
@@ -629,12 +633,14 @@ public class ExposedPathFetcher {
             // substring: the whole response was buffered first - unbounded in memory, and (the
             // request timeout stopping at headers) unbounded in time - and only then truncated.
             // Anything listening on a scanned host's port 15672 chooses what it sends back.
-            HttpResponse<InputStream> response =
-                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
-            String body = SafeHttpGet.readCappedUtf8(response.body(), BODY_LIMIT_BYTES);
-            return new ProbeResponse(
-                    response.statusCode(), response.headers().firstValue("content-type").orElse(null),
-                    (long) body.length(), body, uri.toString());
+            return OneShotHttpClient.call(clientBuilder, client -> {
+                HttpResponse<InputStream> response = SafeHttpGet.send(
+                        client, request, HttpResponse.BodyHandlers.ofInputStream(), PROBE_TOTAL_DEADLINE);
+                String body = SafeHttpGet.readCappedUtf8(response.body(), BODY_LIMIT_BYTES);
+                return new ProbeResponse(
+                        response.statusCode(), response.headers().firstValue("content-type").orElse(null),
+                        (long) body.length(), body, uri.toString());
+            });
         } catch (Exception e) {
             return ProbeResponse.unreachable();
         }

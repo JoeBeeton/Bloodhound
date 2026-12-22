@@ -30,6 +30,7 @@ import javax.net.ssl.SSLSession;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
+import org.freedonia.bloodhound.common.net.OneShotHttpClient;
 import org.freedonia.bloodhound.common.net.SafeAddressValidator;
 import org.freedonia.bloodhound.common.net.ScanUserAgent;
 import org.freedonia.bloodhound.common.scanmodule.ScanModuleException;
@@ -358,9 +359,6 @@ public class TlsFetcher {
     private HstsResult fetchHstsHeader(String hostname) {
         try {
             SafeAddressValidator.requireSafeIfResolvable(hostname);
-            HttpClient client = HttpClient.newBuilder()
-                    .connectTimeout(Duration.ofSeconds(5))
-                    .build();
             HttpRequest request = HttpRequest.newBuilder(URI.create("https://" + hostname + "/"))
                     .timeout(Duration.ofSeconds(8))
                     .header("User-Agent", ScanUserAgent.VALUE)
@@ -368,8 +366,10 @@ public class TlsFetcher {
                     .build();
             // Total deadline (connect + headers + body), not just the 8s headers timeout above:
             // discarding() still waits for the entire body, see SafeHttpGet#send.
-            HttpResponse<Void> response =
-                    SafeHttpGet.send(client, request, HttpResponse.BodyHandlers.discarding(), HSTS_FETCH_DEADLINE);
+            HttpResponse<Void> response = OneShotHttpClient.call(
+                    HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5)),
+                    client -> SafeHttpGet.send(
+                            client, request, HttpResponse.BodyHandlers.discarding(), HSTS_FETCH_DEADLINE));
             return new HstsResult(true, response.headers().firstValue("strict-transport-security").orElse(null));
         } catch (Exception e) {
             return new HstsResult(false, null);

@@ -5,6 +5,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import org.freedonia.bloodhound.common.findings.RawFinding;
+import org.freedonia.bloodhound.common.scanmodule.HostUnreachableException;
 import org.freedonia.bloodhound.common.scanmodule.ModuleResult;
 import org.freedonia.bloodhound.common.scanmodule.ScanContext;
 import org.freedonia.bloodhound.common.scanmodule.ScanModule;
@@ -35,7 +36,16 @@ import org.springframework.stereotype.Component;
 @Component
 public class ExposedPathModule implements ScanModule {
 
-    private final ExposedPathFetcher fetcher = new ExposedPathFetcher();
+    private final ExposedPathFetcher fetcher;
+
+    public ExposedPathModule() {
+        this(new ExposedPathFetcher());
+    }
+
+    /** For tests. */
+    ExposedPathModule(ExposedPathFetcher fetcher) {
+        this.fetcher = fetcher;
+    }
 
     @Override
     public String moduleType() {
@@ -52,7 +62,10 @@ public class ExposedPathModule implements ScanModule {
         String hostname = PayloadSubdomains.singleHost(context);
         ExposedPathFetchResult fetched = fetcher.fetch(hostname);
         if (ExposedPathDecisionLogic.isHostUnreachable(fetched)) {
-            throw new ScanModuleException(hostname + " is unreachable - exposure probes could not run");
+            // Not a plain ScanModuleException: a host serving no web traffic is a scan outcome, and
+            // reporting it as a failure left every run of a target with one such subdomain at
+            // PARTIAL_FAILURE. NucleiFetcher and ZapScanRunner already report it this way.
+            throw new HostUnreachableException(hostname + " is unreachable - exposure probes could not run");
         }
         List<RawFinding> findings = ExposedPathDecisionLogic.decide(hostname, fetched);
         Map<String, Object> metadata = new LinkedHashMap<>();
