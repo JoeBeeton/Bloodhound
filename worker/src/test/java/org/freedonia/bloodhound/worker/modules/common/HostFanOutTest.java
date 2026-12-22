@@ -220,7 +220,7 @@ class HostFanOutTest {
         // take the old code up to 150s (5s per-host timeout aside); it must now stop at once,
         // with the interrupt flag still set and the host tasks themselves interrupted.
         java.util.concurrent.CountDownLatch tasksStarted = new java.util.concurrent.CountDownLatch(2);
-        java.util.concurrent.atomic.AtomicInteger tasksInterrupted = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch tasksInterrupted = new java.util.concurrent.CountDownLatch(2);
         java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
         java.util.concurrent.atomic.AtomicBoolean interruptFlagKept = new java.util.concurrent.atomic.AtomicBoolean();
         Thread jobThread = new Thread(() -> {
@@ -236,7 +236,7 @@ class HostFanOutTest {
                             try {
                                 Thread.sleep(30_000);
                             } catch (InterruptedException e) {
-                                tasksInterrupted.incrementAndGet();
+                                tasksInterrupted.countDown();
                                 throw e;
                             }
                             return List.of(fakeFinding(hostname));
@@ -258,8 +258,10 @@ class HostFanOutTest {
         assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(2_000);
         assertThat(thrown.get()).isInstanceOf(ScanModuleException.class).hasMessageContaining("interrupted");
         assertThat(interruptFlagKept).isTrue();
-        // pool.shutdownNow() in the finally interrupts the host tasks that were mid-flight.
-        org.assertj.core.api.Assertions.assertThat(tasksInterrupted.get()).isEqualTo(2);
+        // pool.shutdownNow() in the finally interrupts the host tasks that were mid-flight, but does
+        // not wait for them: they may still be on their way to the catch block when run() returns.
+        assertThat(tasksInterrupted.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                .as("both in-flight host tasks interrupted").isTrue();
     }
 
     @Test
